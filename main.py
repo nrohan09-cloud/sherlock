@@ -10,12 +10,16 @@ from llm_factory import create_llm
 from settings import settings
 from rich.console import Console
 from rich.panel import Panel
-# from langchain.agents.middleware import (
-#     ShellToolMiddleware,
-#     HostExecutionPolicy,
-#     DockerExecutionPolicy,
-#     CodexSandboxExecutionPolicy
-# )
+from langchain.agents.middleware import FilesystemFileSearchMiddleware
+from langchain.agents.middleware import (
+    HostExecutionPolicy,
+    ShellToolMiddleware,
+    # HostExecutionPolicy,
+    DockerExecutionPolicy,
+    CodexSandboxExecutionPolicy
+)
+from prompts import SYSTEM_PROMPT
+
 # Load environment variables
 load_dotenv()
 
@@ -49,17 +53,23 @@ def create_sql_deep_agent():
     # Create the Deep Agent with all parameters
     agent = create_deep_agent(
         model=model,                                  # Configured LLM instance
-        # memory=["./AGENTS.md"],                       # Agent identity and general instructions
+        memory=["./AGENTS.md"],                       # Agent identity and general instructions
         # skills=["./skills/"],                         # Specialized workflows (query-writing, schema-exploration)
         tools=sql_tools,                              # SQL database tools
         subagents=[],                                 # No subagents needed
-        # backend=FilesystemBackend(root_dir=base_dir, virtual_mode=True),  # Persistent file storage
+        backend=FilesystemBackend(root_dir=base_dir, virtual_mode=True),  # Persistent file storage
         # backend=LocalShellBackend(root_dir=base_dir),
-        system_prompt="""You are my data analyst.""",
-        # middleware=[ShellToolMiddleware(
-        #     workspace_root=base_dir,
+        system_prompt=SYSTEM_PROMPT,
+        middleware=[
+        #     ShellToolMiddleware(
+        #     workspace_root="/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base",
         #     execution_policy=HostExecutionPolicy(),
-        # )]
+        # ),
+        FilesystemFileSearchMiddleware(
+            root_path=base_dir,
+            use_ripgrep=True,
+        )
+        ]
     )
 
     return agent

@@ -4,3 +4,4 @@
 __pycache__/
 *.egg-info/
 *.pyc
+knowledge_base/large_tool_results/
