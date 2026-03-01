@@ -30,7 +30,7 @@ def create_sql_deep_agent():
     """Create and return a text-to-SQL Deep Agent"""
 
     # Get base directory
-    base_dir = "./knowledge_base"#os.path.dirname(os.path.abspath(__file__))
+    base_dir = "/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base"#os.path.dirname(os.path.abspath(__file__))
 
     # Connect to Chinook database
     # db_path = os.path.join(base_dir, "chinook.db")
@@ -45,10 +45,23 @@ def create_sql_deep_agent():
         model=settings.default_llm_model,
         temperature=min(settings.llm_temperature, 0.3)
     )
+    print(settings.default_llm_model)
 
     # Create SQL toolkit and get tools
     toolkit = SQLDatabaseToolkit(db=db, llm=model)
     sql_tools = toolkit.get_tools()
+
+    research_subagent = {
+    "name": "data-analyst-agent",
+    "description": "",
+    "system_prompt": """You are a Lead Data Analyst. You have various tools to read and run queries against my database, 
+    there's also a dump of the schema in
+the supabase_backup.sql file. Check if the data required to answer the question is present first, only if yes, then use the tools
+to run quries and return the answer.""",
+    "tools": [sql_tools],
+    }
+    subagents = [research_subagent]
+
 
     # Create the Deep Agent with all parameters
     agent = create_deep_agent(
