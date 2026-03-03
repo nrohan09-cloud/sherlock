@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 knowledge_base/large_tool_results/
 .vscode/
+knowledge_base/large_tool_results/
+deep_analyst_agent.code-workspace

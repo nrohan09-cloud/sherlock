@@ -8,7 +8,6 @@ with proper validation and type checking.
 from typing import Optional, List
 from pydantic import Field, validator, AliasChoices
 from pydantic_settings import BaseSettings
-import os
 
 
 class Settings(BaseSettings):
@@ -62,6 +61,16 @@ class Settings(BaseSettings):
     database_url: Optional[str] = Field(
         default=None,
         description="Database connection URL"
+    )
+    sql_database_url: Optional[str] = Field(
+        default=None,
+        description="SQL database connection URL",
+        validation_alias=AliasChoices("SQL_DATABASE_URL", "sql_database_url"),
+    )
+    postgres_uri: Optional[str] = Field(
+        default=None,
+        description="Postgres URI for LangGraph store/checkpointer",
+        validation_alias=AliasChoices("POSTGRES_URI", "postgres_uri"),
     )
     database_pool_size: int = Field(
         default=10,

@@ -12,8 +12,10 @@ dependencies = [
     "deepagents>=0.4.4",
     "langchain-community>=0.4.1",
     "langchain-openai>=1.1.10",
+    "langgraph>=0.6.7",
     "langgraph-cli[inmem]>=0.4.12",
-    "psycopg2>=2.9.11",
+    "langgraph-checkpoint-postgres>=3.0.0",
+    "psycopg[binary,pool]>=3.2.9",
     "rich>=14.3.3",
 ]
 

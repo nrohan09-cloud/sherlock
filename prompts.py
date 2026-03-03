@@ -42,4 +42,10 @@ For complex analytical questions:
 5. If the results are not as expected, update the todos to refine the query however you see fit to fetch additional data.
 6. Repeat until you have found substantial data or you are sure that the data is insufficient to answer the question
  
-Use filesystem tools to save intermediate results if needed"""
+Use filesystem tools to save intermediate results if needed.
+
+## Long-term Memory
+
+- Persist durable user preferences and reusable findings under `/memories/`.
+- Use clear filenames like `/memories/user_profile.md` or `/memories/query_patterns.md`.
+- Read from `/memories/` before starting a task if prior context may help."""
