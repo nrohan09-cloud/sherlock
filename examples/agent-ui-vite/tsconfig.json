@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "useDefineForClassFields": true,
+    "lib": ["DOM", "DOM.Iterable", "ES2020"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "strict": true,
+    "forceConsistentCasingInFileNames": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "baseUrl": ".",
+    "paths": {
+      "react": ["node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime.d.ts"],
+      "react/jsx-dev-runtime": ["node_modules/@types/react/jsx-dev-runtime.d.ts"],
+      "@langchain/langgraph-sdk": ["node_modules/@langchain/langgraph-sdk/dist/index.d.ts"],
+      "@langchain/langgraph-sdk/react": ["node_modules/@langchain/langgraph-sdk/dist/react/index.d.ts"],
+      "@deep-analyst-agent/agent-ui": ["../../packages/agent-ui/src/index.ts"],
+      "@deep-analyst-agent/agent-ui/styles.css": ["../../packages/agent-ui/src/styles.css"]
+    }
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,89 @@
+# `@deep-analyst-agent/agent-ui`
+
+Reusable React UI for LangGraph-backed agents. This package is designed for:
+
+- host-owned `deployment_url`, `assistant_id`, and `user_id`
+- streaming chat and thread history
+- a drop-in widget plus composable primitives
+- future structured UI blocks such as charts, tables, and metrics
+
+## Install
+
+```bash
+npm install @deep-analyst-agent/agent-ui @langchain/langgraph-sdk
+```
+
+## Quickstart
+
+```tsx
+"use client";
+
+import {
+  AgentProvider,
+  AgentWidget,
+} from "@deep-analyst-agent/agent-ui";
+import "@deep-analyst-agent/agent-ui/styles.css";
+
+export function AnalystAgent() {
+  return (
+    <AgentProvider
+      deployment_url={process.env.NEXT_PUBLIC_LANGGRAPH_URL!}
+      assistant_id="my_agent"
+      user_id="user_123"
+      resolve_headers={async () => ({
+        "X-Api-Key": await fetch("/api/agent-token").then((res) => res.text()),
+      })}
+    >
+      <AgentWidget />
+    </AgentProvider>
+  );
+}
+```
+
+## Composable usage
+
+```tsx
+import {
+  AgentProvider,
+  AgentThreadList,
+  AgentChatPanel,
+  AgentFilesPanel,
+} from "@deep-analyst-agent/agent-ui";
+import "@deep-analyst-agent/agent-ui/styles.css";
+
+export function CustomAgentLayout() {
+  return (
+    <AgentProvider
+      deployment_url="http://127.0.0.1:2024"
+      assistant_id="my_agent"
+      user_id="user_123"
+    >
+      <div style={{ display: "grid", gridTemplateColumns: "280px 1fr 320px", gap: 16 }}>
+        <AgentThreadList />
+        <AgentChatPanel />
+        <AgentFilesPanel />
+      </div>
+    </AgentProvider>
+  );
+}
+```
+
+## Future visual blocks
+
+The package already exposes a renderer registry so the backend can later emit structured UI blocks such as charts or tables:
+
+```tsx
+<AgentProvider
+  deployment_url="http://127.0.0.1:2024"
+  assistant_id="my_agent"
+  renderers={{
+    chart: ({ block }) => <MyChart data={block.data as any[]} />,
+  }}
+>
+  <AgentWidget />
+</AgentProvider>
+```
+
+## Local example consumer
+
+There is a small Vite consumer app in [`examples/agent-ui-vite`](/Users/rohan/Desktop/projects/deep_analyst_agent/examples/agent-ui-vite) that shows how a host app should own connection state and embed the widget.

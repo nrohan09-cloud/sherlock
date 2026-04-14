@@ -8,3 +8,4 @@ knowledge_base/large_tool_results/
 .vscode/
 knowledge_base/large_tool_results/
 deep_analyst_agent.code-workspace
+node_modules/
