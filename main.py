@@ -168,15 +168,14 @@ def search_memories(query: str, runtime: ToolRuntime, limit: int = 5) -> str:
 def create_sql_deep_agent():
     """Create and return a text-to-SQL Deep Agent"""
 
-    # Get base directory
-    base_dir = "/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base"#os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge_base")
 
-    # Connect to Chinook database
-    # db_path = os.path.join(base_dir, "chinook.db")
+    if not settings.sql_database_url:
+        raise ValueError("Set SQL_DATABASE_URL before starting the agent.")
+
     db = SQLDatabase.from_uri(
-        # f"sqlite:///{db_path}",
-        "postgresql+psycopg://postgres.wuryzsyfytlbrysfnwtj:euV0DtD458k48xhM@aws-0-ap-south-1.pooler.supabase.com:6543/postgres",
-        sample_rows_in_table_info=3
+        settings.sql_database_url,
+        sample_rows_in_table_info=3,
     )
 
     # Initialize LLM for toolkit initialization

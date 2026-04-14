@@ -1,0 +1,25 @@
+.git/
+.vscode/
+*.code-workspace
+
+.env
+.langgraph_api/
+BigQuery Test.json
+
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+knowledge_base/large_tool_results/
+
+examples/
+packages/
+supabase/
+
+**/node_modules/

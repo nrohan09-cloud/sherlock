@@ -1,6 +1,7 @@
 .venv/
 .env
 .langgraph_api/
+BigQuery Test.json
 __pycache__/
 *.egg-info/
 *.pyc
