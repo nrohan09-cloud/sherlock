@@ -173,6 +173,18 @@ class Settings(BaseSettings):
             raise ValueError(f"default_llm_provider must be one of {valid_providers}")
         return v.lower()
 
+    @validator("sql_database_url")
+    def normalize_sql_database_url(cls, v):
+        if v is None:
+            return v
+        text = str(v).strip()
+        # Canonical SQLAlchemy DSN for this project uses the installed psycopg v3 driver.
+        if text.startswith("postgresql://"):
+            return "postgresql+psycopg://" + text[len("postgresql://"):]
+        if text.startswith("postgresql+psycopg2://"):
+            return "postgresql+psycopg://" + text[len("postgresql+psycopg2://"):]
+        return text
+
     @validator("graph_recursion_limit")
     def validate_graph_recursion_limit(cls, v):
         # Keep within sane bounds to avoid runaway loops
