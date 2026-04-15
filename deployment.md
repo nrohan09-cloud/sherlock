@@ -146,14 +146,14 @@ DATABASE_URLS_JSON='{"rms_main":"postgresql://user:password@host:5432/db"}'
 The host app should pass only the logical ID:
 
 ```ts
-run_config={{
-  configurable: {
-    database_id: "rms_main",
-  },
+run_context={{
+  database_id: "rms_main",
 }}
 ```
 
 The agent backend resolves `database_id` to the real `sql_database_url` server-side and lazily initializes SQL tools only for databases that are actually used. `SQL_DATABASE_URL` remains supported as the default fallback database when no `database_id` is provided.
+
+Do not send `config.configurable.database_id` together with `context`. Current LangGraph APIs reject requests that include both `configurable` and `context`. The React package temporarily migrates `run_config.configurable` values into `context` before submitting, but new consumers should use `run_context`.
 
 ## Why `OPENAI_API_KEY` is required even if you change the chat model
 

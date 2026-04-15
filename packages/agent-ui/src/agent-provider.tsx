@@ -12,10 +12,20 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AgentContextValue, AgentProviderProps, AgentThreadListItem, AgentThreadState } from "./types";
+import type {
+  AgentContextValue,
+  AgentProviderProps,
+  AgentRunContext,
+  AgentThreadListItem,
+  AgentThreadState,
+} from "./types";
 import { buildThreadListItem, createMessageId, isUuid } from "./utils";
 
 const AgentContext = createContext<AgentContextValue | null>(null);
+type SubmitRuntimeOptions = {
+  config?: AgentProviderProps["run_config"];
+  context?: AgentRunContext;
+};
 
 async function mergeHeaders(
   requestHeaders: HeadersInit | undefined,
@@ -37,6 +47,38 @@ async function mergeHeaders(
   return headers;
 }
 
+function buildSubmitRuntimeOptions(
+  run_config: AgentProviderProps["run_config"],
+  runContext: AgentRunContext | undefined,
+): SubmitRuntimeOptions {
+  const options: SubmitRuntimeOptions = {};
+  const context: AgentRunContext = {};
+
+  if (run_config) {
+    const { configurable, ...restConfig } = run_config as AgentProviderProps["run_config"] & {
+      configurable?: unknown;
+    };
+
+    if (configurable && typeof configurable === "object" && !Array.isArray(configurable)) {
+      Object.assign(context, configurable);
+    }
+
+    if (Object.keys(restConfig).length > 0) {
+      options.config = restConfig;
+    }
+  }
+
+  if (runContext) {
+    Object.assign(context, runContext);
+  }
+
+  if (Object.keys(context).length > 0) {
+    options.context = context;
+  }
+
+  return options;
+}
+
 export function AgentProvider({
   children,
   deployment_url,
@@ -46,6 +88,7 @@ export function AgentProvider({
   resolve_headers,
   renderers,
   initial_thread_id = null,
+  run_context,
   run_config,
 }: AgentProviderProps) {
   const [threadId, setThreadId] = useState<string | null>(initial_thread_id);
@@ -123,11 +166,21 @@ export function AgentProvider({
   }, [refreshThreads]);
 
   const runContext = useMemo(() => {
-    if (!user_id) {
-      return undefined;
+    const nextContext: AgentRunContext = {
+      ...(run_context ?? {}),
+    };
+
+    if (user_id) {
+      nextContext.user_id = user_id;
     }
-    return { user_id };
-  }, [user_id]);
+
+    return Object.keys(nextContext).length > 0 ? nextContext : undefined;
+  }, [run_context, user_id]);
+
+  const submitRuntimeOptions = useMemo(
+    () => buildSubmitRuntimeOptions(run_config, runContext),
+    [runContext, run_config],
+  );
 
   const stream = useStream<AgentThreadState>({
     assistantId: assistant_id,
@@ -163,26 +216,23 @@ export function AgentProvider({
         optimisticValues: (previous) => ({
           messages: [...(previous.messages ?? []), message],
         }),
-        config: run_config,
-        context: runContext,
+        ...submitRuntimeOptions,
       },
     );
-  }, [runContext, run_config, stream]);
+  }, [stream, submitRuntimeOptions]);
 
   const continueStream = useCallback(() => {
     stream.submit(undefined, {
-      config: run_config,
-      context: runContext,
+      ...submitRuntimeOptions,
     });
-  }, [runContext, run_config, stream]);
+  }, [stream, submitRuntimeOptions]);
 
   const resumeInterrupt = useCallback((value: unknown) => {
     stream.submit(null, {
       command: { resume: value },
-      context: runContext,
-      config: run_config,
+      ...submitRuntimeOptions,
     });
-  }, [runContext, run_config, stream]);
+  }, [stream, submitRuntimeOptions]);
 
   const newThread = useCallback(() => {
     startTransition(() => {
@@ -222,6 +272,7 @@ export function AgentProvider({
     threads_error: threadsError,
     refresh_threads: refreshThreads,
     renderers: renderers ?? {},
+    run_context,
     run_config,
   };
 

@@ -4,6 +4,7 @@ import type { Client, Config, Interrupt, Message, ThreadStatus } from "@langchai
 import type { ReactNode, ComponentType } from "react";
 
 export type AgentHeaders = Record<string, string>;
+export type AgentRunContext = Record<string, unknown>;
 
 export type ResolveAgentHeaders = (input: {
   deployment_url: string;
@@ -58,6 +59,7 @@ export interface AgentProviderProps {
   resolve_headers?: ResolveAgentHeaders;
   renderers?: AgentRendererRegistry;
   initial_thread_id?: string | null;
+  run_context?: AgentRunContext;
   run_config?: Config;
 }
 
@@ -86,5 +88,6 @@ export interface AgentContextValue {
   threads_error: string | null;
   refresh_threads: () => Promise<void>;
   renderers: AgentRendererRegistry;
+  run_context?: AgentRunContext;
   run_config?: Config;
 }

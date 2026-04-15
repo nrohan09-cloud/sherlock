@@ -46,9 +46,10 @@ _NAMESPACE_COMPONENT_SANITIZER = re.compile(r"[^A-Za-z0-9\\-_.@+:~]")
 
 @dataclass
 class AgentContext:
-    """Runtime context passed by callers; user_id controls memory namespace."""
+    """Runtime context passed by callers."""
 
     user_id: str | None = None
+    database_id: str | None = None
 
 
 @dataclass
@@ -132,18 +133,22 @@ def _resolve_runtime_configurable(runtime: object) -> dict[str, object]:
     return configurable
 
 
-def _resolve_user_id_from_runtime(runtime: object) -> str:
-    """Resolve user id from runtime context/config with a stable fallback."""
+def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
+    """Extract one value from LangGraph runtime context."""
     runtime_context = getattr(runtime, "context", None)
 
     if isinstance(runtime_context, dict):
-        user_id = runtime_context.get("user_id")
-        if user_id is not None:
-            return _sanitize_namespace_component(user_id)
-    elif runtime_context is not None:
-        user_id = getattr(runtime_context, "user_id", None)
-        if user_id is not None:
-            return _sanitize_namespace_component(user_id)
+        return runtime_context.get(key)
+    if runtime_context is not None:
+        return getattr(runtime_context, key, None)
+    return None
+
+
+def _resolve_user_id_from_runtime(runtime: object) -> str:
+    """Resolve user id from runtime context/config with a stable fallback."""
+    user_id = _resolve_runtime_context_value(runtime, "user_id")
+    if user_id is not None:
+        return _sanitize_namespace_component(user_id)
 
     configurable = _resolve_runtime_configurable(runtime)
     user_id = configurable.get("user_id")
@@ -154,14 +159,19 @@ def _resolve_user_id_from_runtime(runtime: object) -> str:
 
 
 def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
-    """Resolve the query database for this run from configurable runtime state."""
-    configurable = _resolve_runtime_configurable(runtime)
+    """Resolve the query database for this run from runtime context."""
+    database_id_source = "context.database_id"
+    database_id = _resolve_runtime_context_value(runtime, "database_id")
 
-    database_id = configurable.get("database_id")
+    if database_id is None:
+        configurable = _resolve_runtime_configurable(runtime)
+        database_id = configurable.get("database_id")
+        database_id_source = "configurable.database_id"
+
     if database_id is not None:
         database_id_text = str(database_id).strip()
         if not database_id_text:
-            raise ValueError("configurable.database_id cannot be empty.")
+            raise ValueError(f"{database_id_source} cannot be empty.")
 
         sql_database_url = settings.database_urls.get(database_id_text)
         if sql_database_url is None:
@@ -169,6 +179,7 @@ def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
 
         return database_id_text, sql_database_url
 
+    configurable = _resolve_runtime_configurable(runtime)
     raw_sql_database_url = configurable.get("sql_database_url")
     normalized_sql_database_url = normalize_sql_database_url(raw_sql_database_url)
     if normalized_sql_database_url:
@@ -179,7 +190,7 @@ def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
         return "__default__", settings.sql_database_url
 
     raise ValueError(
-        "No SQL database configured. Set SQL_DATABASE_URL or pass configurable.database_id."
+        "No SQL database configured. Set SQL_DATABASE_URL or pass context.database_id."
     )
 
 

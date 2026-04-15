@@ -23,3 +23,4 @@
 
 - Runtime user identity key: `user_id`.
 - Runtime database selection key: `database_id`.
+- LangGraph runtime values are sent in `context`, not `config.configurable`.

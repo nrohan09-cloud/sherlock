@@ -3,6 +3,7 @@
 Reusable React UI for LangGraph-backed agents. This package is designed for:
 
 - host-owned `deployment_url`, `assistant_id`, and `user_id`
+- host-owned LangGraph runtime context such as `database_id`
 - streaming chat and thread history
 - a drop-in widget plus composable primitives
 - future structured UI blocks such as charts, tables, and metrics
@@ -30,6 +31,9 @@ export function AnalystAgent() {
       deployment_url={process.env.NEXT_PUBLIC_LANGGRAPH_URL!}
       assistant_id="my_agent"
       user_id="user_123"
+      run_context={{
+        database_id: process.env.NEXT_PUBLIC_LANGGRAPH_DATABASE_ID,
+      }}
       resolve_headers={async () => ({
         "X-Api-Key": await fetch("/api/agent-token").then((res) => res.text()),
       })}
@@ -39,6 +43,8 @@ export function AnalystAgent() {
   );
 }
 ```
+
+Use `run_context` for runtime values that the agent should receive on each run. Avoid putting these values under `run_config.configurable`; newer LangGraph APIs use `context` for long-lived runtime state.
 
 ## Composable usage
 
