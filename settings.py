@@ -5,9 +5,26 @@ Uses Pydantic Settings to manage environment variables and configuration
 with proper validation and type checking.
 """
 
-from typing import Optional, List
+import json
+from typing import Any, Optional, List
 from pydantic import Field, validator, AliasChoices
 from pydantic_settings import BaseSettings
+
+
+def normalize_sql_database_url(value: Any) -> Optional[str]:
+    """Normalize supported Postgres DSNs to the project's psycopg v3 form."""
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if text.startswith("postgresql://"):
+        return "postgresql+psycopg://" + text[len("postgresql://"):]
+    if text.startswith("postgresql+psycopg2://"):
+        return "postgresql+psycopg://" + text[len("postgresql+psycopg2://"):]
+    return text
 
 
 class Settings(BaseSettings):
@@ -67,10 +84,20 @@ class Settings(BaseSettings):
         description="SQL database connection URL",
         validation_alias=AliasChoices("SQL_DATABASE_URL", "sql_database_url"),
     )
+    database_urls: dict[str, str] = Field(
+        default_factory=dict,
+        description="Server-side mapping of database_id to SQL database URL",
+        validation_alias=AliasChoices("DATABASE_URLS_JSON", "database_urls"),
+    )
     postgres_uri: Optional[str] = Field(
         default=None,
         description="Postgres URI for LangGraph store/checkpointer",
         validation_alias=AliasChoices("POSTGRES_URI", "postgres_uri"),
+    )
+    database_tool_cache_size: int = Field(
+        default=8,
+        description="Maximum number of lazily cached SQL toolkit bundles",
+        validation_alias=AliasChoices("DATABASE_TOOL_CACHE_SIZE", "database_tool_cache_size"),
     )
     database_pool_size: int = Field(
         default=10,
@@ -175,15 +202,47 @@ class Settings(BaseSettings):
 
     @validator("sql_database_url")
     def normalize_sql_database_url(cls, v):
-        if v is None:
-            return v
-        text = str(v).strip()
-        # Canonical SQLAlchemy DSN for this project uses the installed psycopg v3 driver.
-        if text.startswith("postgresql://"):
-            return "postgresql+psycopg://" + text[len("postgresql://"):]
-        if text.startswith("postgresql+psycopg2://"):
-            return "postgresql+psycopg://" + text[len("postgresql+psycopg2://"):]
-        return text
+        return normalize_sql_database_url(v)
+
+    @validator("database_urls", pre=True)
+    def parse_database_urls(cls, v):
+        if v is None or v == "":
+            return {}
+
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except json.JSONDecodeError as exc:
+                raise ValueError("database_urls must be a valid JSON object") from exc
+
+        if not isinstance(v, dict):
+            raise ValueError("database_urls must be a JSON object mapping database_id to URL")
+
+        normalized: dict[str, str] = {}
+        for raw_key, raw_value in v.items():
+            database_id = str(raw_key).strip()
+            if not database_id:
+                raise ValueError("database_urls contains an empty database_id key")
+
+            sql_database_url = normalize_sql_database_url(raw_value)
+            if sql_database_url is None:
+                raise ValueError(f"database_urls[{database_id!r}] must be a non-empty database URL")
+
+            normalized[database_id] = sql_database_url
+
+        return normalized
+
+    @validator("database_tool_cache_size")
+    def validate_database_tool_cache_size(cls, v):
+        try:
+            iv = int(v)
+        except Exception:
+            raise ValueError("database_tool_cache_size must be an integer")
+        if iv < 1:
+            iv = 1
+        if iv > 128:
+            iv = 128
+        return iv
 
     @validator("graph_recursion_limit")
     def validate_graph_recursion_limit(cls, v):

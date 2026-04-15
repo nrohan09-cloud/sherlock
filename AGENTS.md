@@ -22,3 +22,4 @@
 ## Current Canonical Key Example
 
 - Runtime user identity key: `user_id`.
+- Runtime database selection key: `database_id`.

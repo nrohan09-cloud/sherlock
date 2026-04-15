@@ -2,20 +2,23 @@ import os
 import sys
 import argparse
 import atexit
+import hashlib
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from contextlib import ExitStack
 from dotenv import load_dotenv
 from langchain_community.utilities import SQLDatabase
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 from langchain.tools import ToolRuntime, tool
+from langchain_core.tools import BaseTool
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, StoreBackend
 from langgraph.store.postgres import PostgresStore
 from langgraph.checkpoint.postgres import PostgresSaver
 from llm_factory import create_llm
-from settings import settings
+from settings import normalize_sql_database_url, settings
 from rich.console import Console
 from rich.panel import Panel
 from langchain.agents.middleware import FilesystemFileSearchMiddleware
@@ -36,6 +39,8 @@ console = Console()
 _DB_RESOURCES_STACK: ExitStack | None = None
 _STORE = None
 _CHECKPOINTER = None
+_SQL_TOOLKIT_CACHE: "OrderedDict[str, SqlToolkitBundle]" = OrderedDict()
+_SQL_TOOLKIT_LLM = None
 _NAMESPACE_COMPONENT_SANITIZER = re.compile(r"[^A-Za-z0-9\\-_.@+:~]")
 
 
@@ -46,12 +51,26 @@ class AgentContext:
     user_id: str | None = None
 
 
+@dataclass
+class SqlToolkitBundle:
+    """Reusable SQL toolkit state for one resolved query database."""
+
+    cache_key: str
+    sql_database_url: str
+    db: SQLDatabase
+    tools: dict[str, BaseTool]
+
+
 def _close_db_resources() -> None:
-    """Close opened Postgres store/checkpointer contexts at process shutdown."""
-    global _DB_RESOURCES_STACK
+    """Close opened Postgres resources at process shutdown."""
+    global _DB_RESOURCES_STACK, _SQL_TOOLKIT_CACHE
     if _DB_RESOURCES_STACK is not None:
         _DB_RESOURCES_STACK.close()
         _DB_RESOURCES_STACK = None
+
+    while _SQL_TOOLKIT_CACHE:
+        _, bundle = _SQL_TOOLKIT_CACHE.popitem(last=False)
+        _close_sql_toolkit_bundle(bundle)
 
 
 atexit.register(_close_db_resources)
@@ -90,6 +109,29 @@ def _sanitize_namespace_component(value: object) -> str:
     return sanitized or "anonymous"
 
 
+def _close_sql_toolkit_bundle(bundle: SqlToolkitBundle) -> None:
+    """Dispose SQLAlchemy resources held by an evicted toolkit bundle."""
+    engine = getattr(bundle.db, "_engine", None)
+    if engine is None:
+        return
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+
+
+def _resolve_runtime_configurable(runtime: object) -> dict[str, object]:
+    """Extract LangGraph configurable values from runtime config."""
+    runtime_config = getattr(runtime, "config", None)
+    if not isinstance(runtime_config, dict):
+        return {}
+
+    configurable = runtime_config.get("configurable", {})
+    if not isinstance(configurable, dict):
+        return {}
+    return configurable
+
+
 def _resolve_user_id_from_runtime(runtime: object) -> str:
     """Resolve user id from runtime context/config with a stable fallback."""
     runtime_context = getattr(runtime, "context", None)
@@ -103,15 +145,102 @@ def _resolve_user_id_from_runtime(runtime: object) -> str:
         if user_id is not None:
             return _sanitize_namespace_component(user_id)
 
-    runtime_config = getattr(runtime, "config", None)
-    if isinstance(runtime_config, dict):
-        configurable = runtime_config.get("configurable", {})
-        if isinstance(configurable, dict):
-            user_id = configurable.get("user_id")
-            if user_id is not None:
-                return _sanitize_namespace_component(user_id)
+    configurable = _resolve_runtime_configurable(runtime)
+    user_id = configurable.get("user_id")
+    if user_id is not None:
+        return _sanitize_namespace_component(user_id)
 
     return "anonymous"
+
+
+def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
+    """Resolve the query database for this run from configurable runtime state."""
+    configurable = _resolve_runtime_configurable(runtime)
+
+    database_id = configurable.get("database_id")
+    if database_id is not None:
+        database_id_text = str(database_id).strip()
+        if not database_id_text:
+            raise ValueError("configurable.database_id cannot be empty.")
+
+        sql_database_url = settings.database_urls.get(database_id_text)
+        if sql_database_url is None:
+            raise ValueError(f"Unknown database_id '{database_id_text}'.")
+
+        return database_id_text, sql_database_url
+
+    raw_sql_database_url = configurable.get("sql_database_url")
+    normalized_sql_database_url = normalize_sql_database_url(raw_sql_database_url)
+    if normalized_sql_database_url:
+        hashed = hashlib.sha256(normalized_sql_database_url.encode("utf-8")).hexdigest()[:12]
+        return f"url:{hashed}", normalized_sql_database_url
+
+    if settings.sql_database_url:
+        return "__default__", settings.sql_database_url
+
+    raise ValueError(
+        "No SQL database configured. Set SQL_DATABASE_URL or pass configurable.database_id."
+    )
+
+
+def _get_sql_toolkit_llm():
+    """Reuse the agent LLM instance for SQL query checking."""
+    global _SQL_TOOLKIT_LLM
+    if _SQL_TOOLKIT_LLM is None:
+        _SQL_TOOLKIT_LLM = create_llm(
+            model=settings.default_llm_model,
+            temperature=min(settings.llm_temperature, 0.3),
+        )
+    return _SQL_TOOLKIT_LLM
+
+
+def _build_sql_toolkit_bundle(cache_key: str, sql_database_url: str) -> SqlToolkitBundle:
+    """Create a toolkit bundle bound to one concrete SQL database URL."""
+    db = SQLDatabase.from_uri(
+        sql_database_url,
+        sample_rows_in_table_info=3,
+    )
+    toolkit = SQLDatabaseToolkit(db=db, llm=_get_sql_toolkit_llm())
+    tools = {tool.name: tool for tool in toolkit.get_tools()}
+    return SqlToolkitBundle(
+        cache_key=cache_key,
+        sql_database_url=sql_database_url,
+        db=db,
+        tools=tools,
+    )
+
+
+def _get_runtime_sql_tools(runtime: ToolRuntime) -> dict[str, BaseTool]:
+    """Lazily build and reuse SQL tools for the runtime-selected database."""
+    cache_key, sql_database_url = _resolve_sql_database_target(runtime)
+    cached_bundle = _SQL_TOOLKIT_CACHE.get(cache_key)
+
+    if cached_bundle is not None and cached_bundle.sql_database_url == sql_database_url:
+        _SQL_TOOLKIT_CACHE.move_to_end(cache_key)
+        return cached_bundle.tools
+
+    if cached_bundle is not None:
+        _close_sql_toolkit_bundle(cached_bundle)
+        del _SQL_TOOLKIT_CACHE[cache_key]
+
+    bundle = _build_sql_toolkit_bundle(cache_key=cache_key, sql_database_url=sql_database_url)
+    _SQL_TOOLKIT_CACHE[cache_key] = bundle
+
+    while len(_SQL_TOOLKIT_CACHE) > settings.database_tool_cache_size:
+        _, evicted_bundle = _SQL_TOOLKIT_CACHE.popitem(last=False)
+        _close_sql_toolkit_bundle(evicted_bundle)
+
+    return bundle.tools
+
+
+def _invoke_runtime_sql_tool(tool_name: str, runtime: ToolRuntime, payload: dict[str, object]):
+    """Invoke one SQL toolkit tool against the runtime-selected database."""
+    try:
+        sql_tools = _get_runtime_sql_tools(runtime)
+        tool = sql_tools[tool_name]
+        return tool.invoke(payload)
+    except Exception as exc:
+        return f"Database tool unavailable: {exc}"
 
 
 def _user_scoped_store_namespace(ctx) -> tuple[str, ...]:
@@ -165,41 +294,51 @@ def search_memories(query: str, runtime: ToolRuntime, limit: int = 5) -> str:
     return "\n".join(lines)
 
 
+@tool
+def sql_db_query(query: str, runtime: ToolRuntime):
+    """Execute a SQL query against the runtime-selected database and return the result."""
+    return _invoke_runtime_sql_tool("sql_db_query", runtime, {"query": query})
+
+
+@tool
+def sql_db_schema(table_names: str, runtime: ToolRuntime) -> str:
+    """Get schema and sample rows for the specified SQL tables."""
+    return _invoke_runtime_sql_tool("sql_db_schema", runtime, {"table_names": table_names})
+
+
+@tool
+def sql_db_list_tables(runtime: ToolRuntime, tool_input: str = "") -> str:
+    """Return a comma-separated list of tables in the runtime-selected database."""
+    return _invoke_runtime_sql_tool("sql_db_list_tables", runtime, {"tool_input": tool_input})
+
+
+@tool
+def sql_db_query_checker(query: str, runtime: ToolRuntime) -> str:
+    """Double check whether a SQL query is valid before executing it."""
+    return _invoke_runtime_sql_tool("sql_db_query_checker", runtime, {"query": query})
+
+
 def create_sql_deep_agent():
     """Create and return a text-to-SQL Deep Agent"""
 
     base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge_base")
-
-    if not settings.sql_database_url:
-        raise ValueError("Set SQL_DATABASE_URL before starting the agent.")
-
-    db = SQLDatabase.from_uri(
-        settings.sql_database_url,
-        sample_rows_in_table_info=3,
-    )
 
     # Initialize LLM for toolkit initialization
     model = create_llm(
         model=settings.default_llm_model,
         temperature=min(settings.llm_temperature, 0.3)
     )
+    global _SQL_TOOLKIT_LLM
+    _SQL_TOOLKIT_LLM = model
     print(settings.default_llm_model)
 
-    # Create SQL toolkit and get tools
-    toolkit = SQLDatabaseToolkit(db=db, llm=model)
-    sql_tools = toolkit.get_tools()
+    sql_tools = [
+        sql_db_query,
+        sql_db_schema,
+        sql_db_list_tables,
+        sql_db_query_checker,
+    ]
     all_tools = [*sql_tools, search_memories]
-
-    research_subagent = {
-    "name": "data-analyst-agent",
-    "description": "",
-    "system_prompt": """You are a Lead Data Analyst. You have various tools to read and run queries against my database, 
-    there's also a dump of the schema in
-the supabase_backup.sql file. Check if the data required to answer the question is present first, only if yes, then use the tools
-to run quries and return the answer.""",
-    "tools": [sql_tools],
-    }
-    subagents = [research_subagent]
     # store, checkpointer = _get_persistent_store_and_checkpointer()
 
 
