@@ -41,11 +41,11 @@ export default defineConfig({
         ),
       },
       {
-        find: "@deep-analyst-agent/agent-ui/styles.css",
+        find: "@nrohan09/agent-ui/styles.css",
         replacement: resolve(__dirname, "../../packages/agent-ui/src/styles.css"),
       },
       {
-        find: "@deep-analyst-agent/agent-ui",
+        find: "@nrohan09/agent-ui",
         replacement: resolve(__dirname, "../../packages/agent-ui/src/index.ts"),
       },
     ],

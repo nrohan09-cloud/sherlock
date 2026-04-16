@@ -3,12 +3,13 @@ import {
   AgentProvider,
   AgentWidget,
   type AgentRendererProps,
-} from "@deep-analyst-agent/agent-ui";
+} from "@nrohan09/agent-ui";
 
 type ExampleConfig = {
   deployment_url: string;
   assistant_id: string;
   user_id: string;
+  database_id: string;
   api_key: string;
   auth_scheme: string;
 };
@@ -16,9 +17,10 @@ type ExampleConfig = {
 const STORAGE_KEY = "agent-ui-vite-example-config";
 
 const defaultConfig: ExampleConfig = {
-  deployment_url: "http://127.0.0.1:2024",
+  deployment_url: "https://deep-analyst-agent.onrender.com",
   assistant_id: "my_agent",
   user_id: "demo_user",
+  database_id: "rms_dev",
   api_key: "",
   auth_scheme: "langsmith",
 };
@@ -149,6 +151,20 @@ export default function App() {
           </label>
 
           <label className="host-field">
+            <span>Database ID</span>
+            <input
+              value={config.database_id}
+              onChange={(event) =>
+                setConfig((current) => ({
+                  ...current,
+                  database_id: event.target.value,
+                }))
+              }
+              placeholder="rms_dev"
+            />
+          </label>
+
+          <label className="host-field">
             <span>API key</span>
             <input
               value={config.api_key}
@@ -184,6 +200,11 @@ export default function App() {
             deployment_url={config.deployment_url}
             assistant_id={config.assistant_id}
             user_id={config.user_id || undefined}
+            run_context={
+              config.database_id.trim()
+                ? { database_id: config.database_id.trim() }
+                : undefined
+            }
             headers={
               config.auth_scheme
                 ? { "x-auth-scheme": config.auth_scheme }

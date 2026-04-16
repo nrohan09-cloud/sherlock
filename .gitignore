@@ -10,3 +10,4 @@ knowledge_base/large_tool_results/
 knowledge_base/large_tool_results/
 deep_analyst_agent.code-workspace
 node_modules/
+package-lock.json

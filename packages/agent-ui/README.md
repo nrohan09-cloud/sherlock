@@ -1,4 +1,4 @@
-# `@deep-analyst-agent/agent-ui`
+# `@nrohan09/agent-ui`
 
 Reusable React UI for LangGraph-backed agents. This package is designed for:
 
@@ -11,7 +11,7 @@ Reusable React UI for LangGraph-backed agents. This package is designed for:
 ## Install
 
 ```bash
-npm install @deep-analyst-agent/agent-ui @langchain/langgraph-sdk
+npm install @nrohan09/agent-ui @langchain/langgraph-sdk
 ```
 
 ## Quickstart
@@ -22,8 +22,8 @@ npm install @deep-analyst-agent/agent-ui @langchain/langgraph-sdk
 import {
   AgentProvider,
   AgentWidget,
-} from "@deep-analyst-agent/agent-ui";
-import "@deep-analyst-agent/agent-ui/styles.css";
+} from "@nrohan09/agent-ui";
+import "@nrohan09/agent-ui/styles.css";
 
 export function AnalystAgent() {
   return (
@@ -54,8 +54,8 @@ import {
   AgentThreadList,
   AgentChatPanel,
   AgentFilesPanel,
-} from "@deep-analyst-agent/agent-ui";
-import "@deep-analyst-agent/agent-ui/styles.css";
+} from "@nrohan09/agent-ui";
+import "@nrohan09/agent-ui/styles.css";
 
 export function CustomAgentLayout() {
   return (

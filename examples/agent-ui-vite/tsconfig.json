@@ -22,8 +22,8 @@
       "react/jsx-dev-runtime": ["node_modules/@types/react/jsx-dev-runtime.d.ts"],
       "@langchain/langgraph-sdk": ["node_modules/@langchain/langgraph-sdk/dist/index.d.ts"],
       "@langchain/langgraph-sdk/react": ["node_modules/@langchain/langgraph-sdk/dist/react/index.d.ts"],
-      "@deep-analyst-agent/agent-ui": ["../../packages/agent-ui/src/index.ts"],
-      "@deep-analyst-agent/agent-ui/styles.css": ["../../packages/agent-ui/src/styles.css"]
+      "@nrohan09/agent-ui": ["../../packages/agent-ui/src/index.ts"],
+      "@nrohan09/agent-ui/styles.css": ["../../packages/agent-ui/src/styles.css"]
     }
   },
   "include": ["src"]
