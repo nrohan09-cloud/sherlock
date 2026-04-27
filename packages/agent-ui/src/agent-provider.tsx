@@ -83,7 +83,6 @@ export function AgentProvider({
   children,
   deployment_url,
   assistant_id,
-  user_id,
   headers,
   resolve_headers,
   renderers,
@@ -99,7 +98,6 @@ export function AgentProvider({
     assistant_id,
     deployment_url,
     thread_id: initial_thread_id,
-    user_id,
   });
 
   useEffect(() => {
@@ -107,9 +105,8 @@ export function AgentProvider({
       assistant_id,
       deployment_url,
       thread_id: threadId,
-      user_id,
     };
-  }, [assistant_id, deployment_url, threadId, user_id]);
+  }, [assistant_id, deployment_url, threadId]);
 
   const client = useMemo(() => {
     return new Client<AgentThreadState>({
@@ -124,7 +121,6 @@ export function AgentProvider({
           assistant_id: requestContextRef.current.assistant_id,
           deployment_url: requestContextRef.current.deployment_url,
           thread_id: requestContextRef.current.thread_id,
-          user_id: requestContextRef.current.user_id,
         });
 
         return {
@@ -170,12 +166,8 @@ export function AgentProvider({
       ...(run_context ?? {}),
     };
 
-    if (user_id) {
-      nextContext.user_id = user_id;
-    }
-
     return Object.keys(nextContext).length > 0 ? nextContext : undefined;
-  }, [run_context, user_id]);
+  }, [run_context]);
 
   const submitRuntimeOptions = useMemo(
     () => buildSubmitRuntimeOptions(run_config, runContext),
@@ -244,7 +236,6 @@ export function AgentProvider({
     client,
     deployment_url,
     assistant_id,
-    user_id,
     thread_id: threadId,
     set_thread_id: (nextThreadId) => {
       startTransition(() => {

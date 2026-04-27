@@ -4,7 +4,8 @@ This is a small consumer app for the reusable React package in [`packages/agent-
 
 It demonstrates:
 
-- host-owned `deployment_url`, `assistant_id`, and `user_id`
+- host-owned `deployment_url` and `assistant_id`
+- passing `Authorization: Bearer <token>` when you want to test Supabase user auth propagation
 - passing static headers and a token resolver into `AgentProvider`
 - rendering the drop-in `AgentWidget`
 - registering a host-side custom renderer for future `chart` UI blocks

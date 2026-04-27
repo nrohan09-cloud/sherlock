@@ -216,6 +216,10 @@
   background: linear-gradient(135deg, rgba(29, 93, 88, 0.1), rgba(255, 255, 255, 0.92));
 }
 
+.da-message--tool {
+  background: linear-gradient(135deg, rgba(29, 93, 88, 0.06), rgba(255, 255, 255, 0.96));
+}
+
 .da-message__header {
   display: flex;
   align-items: center;
@@ -261,9 +265,46 @@
   font-weight: 700;
 }
 
+.da-tool-card__row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.da-tool-card__meta,
+.da-tool-artifact__label {
+  margin: 8px 0 0;
+  color: var(--da-muted);
+  font-size: 12px;
+}
+
+.da-tool-status {
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.da-tool-status--success {
+  background: rgba(24, 114, 82, 0.12);
+  color: #13684a;
+}
+
+.da-tool-status--error {
+  background: rgba(162, 59, 50, 0.12);
+  color: var(--da-danger);
+}
+
+.da-tool-artifact {
+  margin-top: 10px;
+}
+
 .da-tool-card__args,
 .da-block--json,
-.da-file-card__content {
+.da-file-card__content,
+.da-tool-artifact__content {
   margin: 8px 0 0;
   white-space: pre-wrap;
   word-break: break-word;

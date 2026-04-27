@@ -1,231 +1,262 @@
-# Render Deployment Steps For `deep_analyst_agent`
+# Render Deployment Guide
 
-This project already has a root-level `Dockerfile` and `langgraph.json`, so Render can deploy it as a Docker web service from the repository root.
+This repository deploys to Render as a Docker-backed web service from the repo root.
 
-## Current repo shape
+The current deployment contract is:
 
-- `Dockerfile` is at the repo root.
-- `langgraph.json` is at the repo root.
-- The served assistant ID is `my_agent`.
-- The Docker image starts from `langchain/langgraph-api:3.11`.
-- The Dockerfile currently uses `ADD . /deps/deep_analyst_agent`, so the full repo becomes part of the Docker build context.
+- Dockerfile: `./Dockerfile`
+- LangGraph config: `./langgraph.json`
+- Graph id: `my_agent`
+- Graph entrypoint: `./main.py:agent`
+- Base image: `langchain/langgraph-api:3.11-wolfi`
 
-## Important blockers before deploying
+Use this file as the canonical deployment reference for later developers.
 
-Do these before pushing the repo to GitHub. The current code is not Render-safe as-is.
+## How This Service Is Structured
 
-1. Fix the hardcoded local filesystem path in [main.py](/Users/rohan/Desktop/projects/deep_analyst_agent/main.py:172).
+- Render builds the root `Dockerfile`.
+- The Docker image copies the repo into `/deps/deep_analyst_agent`.
+- The Docker image sets `LANGSERVE_GRAPHS='{"my_agent": "/deps/deep_analyst_agent/main.py:agent"}'`.
+- The Docker image also sets `LANGGRAPH_STORE` to use OpenAI embeddings.
+- The root URL should respond with `{"ok": true}` once the service is healthy.
 
-Current code:
+## Prerequisites
 
-```python
-base_dir = "/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base"
-```
+Before creating or updating the Render service, make sure:
 
-This path only exists on your laptop. It will not exist inside the Render container.
+- The repo is pushed to GitHub.
+- `.env` is not committed.
+- Real credential files are not committed.
+- `.dockerignore` excludes local-only files such as `.venv`, `.env`, `.git`, and large local artifacts
+- you have the required runtime secrets ready
 
-Change it to something container-safe, for example:
+## Render Service Settings
 
-```python
-base_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "knowledge_base")
-```
+Create a `Web Service` in Render with these settings:
 
-2. Fix the hardcoded database URI in [main.py](/Users/rohan/Desktop/projects/deep_analyst_agent/main.py:176).
+- Runtime: `Docker`
+- Root Directory: leave empty
+- Dockerfile Path: `./Dockerfile`
+- Docker Build Context: `.`
+- Start Command: leave empty
+- Docker Command: leave empty
+- Auto Deploy: recommended
+- Branch: whichever branch you want Render to deploy
 
-Current code:
+The service uses the Docker image entrypoint from `langgraph/langgraph-api`, so you should not add a custom start command unless you are intentionally changing the runtime model.
 
-```python
-db = SQLDatabase.from_uri(
-    "postgresql+psycopg://...",
-    sample_rows_in_table_info=3
-)
-```
+## Environment Variables
 
-This should come from an environment variable, not from source code.
+Render does not read your local `.env`. Add environment variables in the Render dashboard.
 
-A better version is:
-
-```python
-if not settings.sql_database_url:
-    raise ValueError("Set SQL_DATABASE_URL before starting the agent.")
-
-db = SQLDatabase.from_uri(
-    settings.sql_database_url,
-    sample_rows_in_table_info=3,
-)
-```
-
-3. Remove or rotate any real credential files before pushing.
-
-The repo currently contains `BigQuery Test.json`. If that file contains a real service-account key, do not push it to GitHub. Remove it from the repo or replace it with a sanitized placeholder.
-
-4. Add a `.dockerignore`.
-
-This is strongly recommended because the Dockerfile currently uses:
-
-```dockerfile
-ADD . /deps/deep_analyst_agent
-```
-
-Without a `.dockerignore`, the full tracked repo is copied into the image build context. At minimum, exclude:
-
-```text
-.venv
-.env
-.langgraph_api
-__pycache__
-*.pyc
-*.egg-info
-.git
-.vscode
-node_modules
-```
-
-## Step-by-step deployment flow
-
-1. Make the two code fixes above in `main.py`.
-2. Add a `.dockerignore`.
-3. Make sure `.env` stays local only and is not committed.
-4. Commit the repo to git.
-5. Push the repo to GitHub.
-6. Open Render.
-7. Create a new `Web Service`.
-8. Connect the GitHub repo.
-9. Select the branch you want Render to deploy.
-10. Set the runtime to `Docker`.
-11. Leave `Root Directory` empty because this project’s `Dockerfile` is already at the repo root.
-12. Set `Dockerfile Path` to `./Dockerfile`.
-13. Set `Docker Build Context` to `.`.
-14. Leave `Start Command` empty.
-15. Leave `Docker Command` empty.
-16. Choose the region closest to your users. `Singapore` is a reasonable match if you want parity with your other project.
-17. Turn on auto-deploy if you want pushes to redeploy automatically.
-18. Add the required environment variables in Render.
-19. Create the service and wait for the first deploy to finish.
-
-## Environment variables to add in Render
-
-Render will not use your local `.env` file. Add these in the Render dashboard manually.
-
-Required:
+Required for startup:
 
 - `OPENAI_API_KEY`
+
+Query database configuration:
+
+- Use `SQL_DATABASE_URL` for a single default database when the service should query one database.
+- Use `DATABASE_URLS_JSON` for a server-side mapping of `database_id` to database URL when the caller chooses the database per run.
+
+Recommended explicit production settings:
+
 - `DEFAULT_LLM_PROVIDER`
 - `DEFAULT_LLM_MODEL`
 - `SECRET_KEY`
 
-Usually needed:
+Optional but commonly useful:
 
-- `SQL_DATABASE_URL`
-- `DATABASE_URLS_JSON`
 - `LLM_TEMPERATURE`
 - `RECURSION_LIMIT`
+- `DATABASE_TOOL_CACHE_SIZE`
 - `DEBUG`
-- `API_HOST`
-- `API_PORT`
-
-Optional:
-
-- `ANTHROPIC_API_KEY`
-- `POSTGRES_URI`
 - `LANGSMITH_TRACING`
-- `LANGSMITH_ENDPOINT`
 - `LANGSMITH_API_KEY`
+- `LANGSMITH_ENDPOINT`
 - `LANGSMITH_PROJECT`
+- `ANTHROPIC_API_KEY`
 
-## Host-selected query databases
+Currently not required by the active deployment path:
 
-The agent can now choose the query database per run from a host-provided `database_id`.
+- `POSTGRES_URI`
 
-Use `DATABASE_URLS_JSON` on the agent deployment to map logical IDs to real database URLs:
+`POSTGRES_URI` exists in the app settings, but the custom store/checkpointer initialization is currently not active in `main.py`, so the deployed path does not require it.
+
+## Database URL Rules
+
+The project canonicalizes SQLAlchemy Postgres URLs to the `psycopg` v3 driver.
+
+Accepted input forms:
+
+- `postgresql://...`
+- `postgresql+psycopg://...`
+- `postgresql+psycopg2://...`
+
+The settings layer normalizes these to:
+
+```text
+postgresql+psycopg://...
+```
+
+Prefer storing the canonical `postgresql+psycopg://...` form in Render going forward.
+
+## Single-Database Deployment
+
+If the service should always query one database, set:
 
 ```bash
-DATABASE_URLS_JSON='{"rms_main":"postgresql://user:password@host:5432/db"}'
+SQL_DATABASE_URL=postgresql+psycopg://user:password@host:5432/dbname
 ```
 
-The host app should pass only the logical ID:
+In this mode the agent uses that database as the default query target.
 
-```ts
-run_context={{
-  database_id: "rms_main",
-}}
+## Multi-Database Deployment
+
+If the host app chooses the database per request, set:
+
+```bash
+DATABASE_URLS_JSON='{"rms_main":"postgresql+psycopg://user:password@host:5432/dbname"}'
 ```
 
-The agent backend resolves `database_id` to the real `sql_database_url` server-side and lazily initializes SQL tools only for databases that are actually used. `SQL_DATABASE_URL` remains supported as the default fallback database when no `database_id` is provided.
+Then the caller should pass a logical `database_id` in runtime context, not a raw database URL.
 
-Do not send `config.configurable.database_id` together with `context`. Current LangGraph APIs reject requests that include both `configurable` and `context`. The React package temporarily migrates `run_config.configurable` values into `context` before submitting, but new consumers should use `run_context`.
+Example:
 
-## Why `OPENAI_API_KEY` is required even if you change the chat model
+```json
+{
+  "database_id": "rms_main"
+}
+```
 
-The Dockerfile sets this store configuration:
+This keeps real database URLs server-side and out of client-visible payloads.
+
+## Supabase Auth for RLS
+
+If RMS sends Supabase user session tokens to the agent, configure the backend so it can verify those tokens server-side and derive the RLS user from the verified `sub` claim.
+
+Set:
+
+```bash
+SUPABASE_URL=https://<project-ref>.supabase.co
+```
+
+Then choose one verification mode:
+
+1. Asymmetric JWT signing or JWKS verification:
+
+```bash
+SUPABASE_URL=https://<project-ref>.supabase.co
+```
+
+Optional override:
+
+```bash
+SUPABASE_JWKS_URL=https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json
+```
+
+2. Legacy/shared-secret verification:
+
+```bash
+SUPABASE_JWT_SECRET=<supabase-jwt-secret>
+```
+
+3. Auth-server verification fallback:
+
+```bash
+SUPABASE_PUBLISHABLE_KEY=<supabase-publishable-key>
+# or
+SUPABASE_ANON_KEY=<supabase-anon-key>
+```
+
+The host app should send:
+
+```http
+Authorization: Bearer <supabase-user-access-token>
+```
+
+When a valid Supabase token is present, the backend derives the RLS and memory identity from the verified token `sub`, not from a client-supplied `user_id`.
+
+## Why `OPENAI_API_KEY` Is Mandatory
+
+The Dockerfile sets:
 
 ```dockerfile
 ENV LANGGRAPH_STORE='{"index": {"embed": "openai:text-embedding-3-small", "dims": 1536, "fields": ["$"]}}'
 ```
 
-That means OpenAI embeddings are used for the LangGraph store. So `OPENAI_API_KEY` is required unless you also change that Dockerfile store configuration.
+That means the LangGraph store uses OpenAI embeddings at startup. Even if you change the chat model, the deployment still needs `OPENAI_API_KEY` unless you also change the store configuration in the Dockerfile.
 
-## Exact Render settings for this repo
+## Deployment Steps
 
-Use these values:
+1. Confirm the repo is in a deployable state and all needed changes are committed.
+2. Push the branch to GitHub.
+3. Open the Render dashboard.
+4. Create or update the Docker web service using the settings above.
+5. Add or update the environment variables in Render.
+6. Trigger a deploy or let auto-deploy pick up the new commit.
+7. Watch the build logs until the image is built and the service enters runtime startup.
+8. Confirm the deploy reaches `live`.
 
-- Service type: `Web Service`
-- Runtime: `Docker`
-- Root Directory: empty
-- Dockerfile Path: `./Dockerfile`
-- Docker Build Context: `.`
-- Docker Command: empty
-- Branch: whichever branch you push
-- Auto Deploy: your choice
+## What Success Looks Like
 
-## How Render will read this project
+After a successful deploy:
 
-Because the Dockerfile is at the repo root, Render will effectively do the equivalent of:
+- Render marks the deploy as `live`
+- `https://<service>.onrender.com/` returns `{"ok":true}`
+- `https://<service>.onrender.com/docs` loads
+- the graph id remains `my_agent`
 
-```bash
-git clone <your-repo>
-cd <repo-root>
-docker build -f ./Dockerfile .
-```
+## Recommended Validation After Deploy
 
-Inside the built container, the LangGraph graph that gets served is:
+Run these checks:
 
-```json
-{
-  "my_agent": "./main.py:agent"
-}
-```
+1. Open the service root and confirm it returns a healthy response.
+2. Open `/docs`.
+3. Send one real request that exercises the SQL path.
+4. If using multi-database mode, verify that a request with `database_id` resolves correctly.
+5. Check the Render logs for startup warnings or repeated reconnect loops.
 
-and the Dockerfile maps that to:
+## Troubleshooting
 
-```dockerfile
-ENV LANGSERVE_GRAPHS='{"my_agent": "/deps/deep_analyst_agent/main.py:agent"}'
-```
+### `No module named 'psycopg2'`
 
-## Post-deploy checks
+This happened previously when SQLAlchemy tried to use the wrong Postgres driver. The project now normalizes `SQL_DATABASE_URL` to `postgresql+psycopg://...`, but if you override connection handling elsewhere, keep the canonical driver form.
 
-After the service is live:
+### `No open ports detected on 0.0.0.0`
 
-1. Open the Render URL in the browser.
-2. Open `/docs` on that same base URL and confirm the LangGraph API is up.
-3. Confirm the assistant ID is `my_agent` when connecting any frontend or client.
-4. Test one real request that touches the SQL toolkit.
-5. Check Render logs for missing env vars or path errors.
+Render can print this message transiently during startup before the LangGraph API finishes booting. If it persists and the deploy fails, the application likely died during startup. Check the logs immediately above the port warning for the real exception.
 
-## Likely failure modes on the first deploy
+### Missing `OPENAI_API_KEY`
 
-- `knowledge_base` path failure because of the current absolute path in `main.py`
-- database connection failure because the SQL URI is currently hardcoded instead of injected
-- missing `OPENAI_API_KEY`
-- pushing credential files by accident because `BigQuery Test.json` is currently in the repo
-- bloated Docker context because there is no `.dockerignore`
+If the service stalls or fails during embedding initialization, verify `OPENAI_API_KEY` is present and valid. The store configuration requires it at startup.
 
-## Recommended order
+### Query database not configured
 
-1. Fix `main.py`.
-2. Add `.dockerignore`.
-3. Remove or sanitize credential files.
-4. Push to GitHub.
-5. Create the Render web service.
-6. Add env vars.
-7. Deploy.
+If the agent cannot reach a query database, verify one of these is set correctly:
+
+- `SQL_DATABASE_URL`
+- `DATABASE_URLS_JSON`
+
+If you use `DATABASE_URLS_JSON`, make sure the caller passes a valid `database_id`.
+
+### Supabase / pooled Postgres issues
+
+If startup or query execution fails with connection-pool or prepared-statement errors, inspect the exact Postgres endpoint you supplied. Pooler endpoints and direct database endpoints do not behave the same way under all drivers and pooling modes.
+
+## Operational Notes
+
+- The repo itself does not define an application-level Redis URI.
+- Render and the LangGraph runtime may show Redis-related configuration in runtime logs, but that is not configured in this repo.
+- Keep `Dockerfile` and `langgraph.json` aligned if you change the graph entrypoint or image behavior.
+
+## Files To Review Before Changing Deployment Behavior
+
+- `Dockerfile`
+- `langgraph.json`
+- `main.py`
+- `settings.py`
+- `.dockerignore`
+
+## Maintenance Rule
+
+If you change the deployment contract, update this file in the same PR so the repository keeps one canonical Render deployment guide.

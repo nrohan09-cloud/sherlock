@@ -149,6 +149,48 @@ class Settings(BaseSettings):
         description="LangSmith project name",
         validation_alias=AliasChoices("LANGSMITH_PROJECT", "LANGCHAIN_PROJECT", "langsmith_project"),
     )
+
+    # Supabase auth settings
+    supabase_url: Optional[str] = Field(
+        default=None,
+        description="Supabase project URL used for JWT issuer and JWKS discovery",
+        validation_alias=AliasChoices("SUPABASE_URL", "supabase_url"),
+    )
+    supabase_jwt_secret: Optional[str] = Field(
+        default=None,
+        description="Legacy/shared Supabase JWT secret for local HS256 verification",
+        validation_alias=AliasChoices("SUPABASE_JWT_SECRET", "supabase_jwt_secret"),
+    )
+    supabase_anon_key: Optional[str] = Field(
+        default=None,
+        description="Supabase anon API key used for /auth/v1/user token verification fallback",
+        validation_alias=AliasChoices("SUPABASE_ANON_KEY", "supabase_anon_key"),
+    )
+    supabase_publishable_key: Optional[str] = Field(
+        default=None,
+        description="Supabase publishable API key used for /auth/v1/user token verification fallback",
+        validation_alias=AliasChoices("SUPABASE_PUBLISHABLE_KEY", "supabase_publishable_key"),
+    )
+    supabase_jwks_url: Optional[str] = Field(
+        default=None,
+        description="Explicit Supabase JWKS URL. Defaults to <SUPABASE_URL>/auth/v1/.well-known/jwks.json",
+        validation_alias=AliasChoices("SUPABASE_JWKS_URL", "supabase_jwks_url"),
+    )
+    supabase_jwt_issuer: Optional[str] = Field(
+        default=None,
+        description="Expected Supabase JWT issuer. Defaults to <SUPABASE_URL>/auth/v1",
+        validation_alias=AliasChoices("SUPABASE_JWT_ISSUER", "supabase_jwt_issuer"),
+    )
+    supabase_jwt_audience: Optional[str] = Field(
+        default="authenticated",
+        description="Expected Supabase JWT audience for end-user access tokens",
+        validation_alias=AliasChoices("SUPABASE_JWT_AUDIENCE", "supabase_jwt_audience"),
+    )
+    supabase_auth_timeout_seconds: float = Field(
+        default=5.0,
+        description="Timeout for Supabase auth server verification requests",
+        validation_alias=AliasChoices("SUPABASE_AUTH_TIMEOUT_SECONDS", "supabase_auth_timeout_seconds"),
+    )
     
     # Analysis settings
     max_execution_time: int = Field(
@@ -199,6 +241,32 @@ class Settings(BaseSettings):
         if v.lower() not in valid_providers:
             raise ValueError(f"default_llm_provider must be one of {valid_providers}")
         return v.lower()
+
+    @validator("supabase_url", "supabase_jwks_url", "supabase_jwt_issuer", pre=True)
+    def normalize_optional_url_like_value(cls, v):
+        if v is None:
+            return None
+        text = str(v).strip()
+        if not text:
+            return None
+        return text.rstrip("/")
+
+    @validator("supabase_jwt_audience", pre=True)
+    def normalize_supabase_jwt_audience(cls, v):
+        if v is None:
+            return None
+        text = str(v).strip()
+        return text or None
+
+    @validator("supabase_auth_timeout_seconds")
+    def validate_supabase_auth_timeout_seconds(cls, v):
+        try:
+            timeout = float(v)
+        except Exception:
+            raise ValueError("supabase_auth_timeout_seconds must be a number")
+        if timeout <= 0:
+            raise ValueError("supabase_auth_timeout_seconds must be greater than 0")
+        return timeout
 
     @validator("sql_database_url")
     def normalize_sql_database_url(cls, v):

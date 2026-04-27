@@ -9,7 +9,6 @@ export type AgentRunContext = Record<string, unknown>;
 export type ResolveAgentHeaders = (input: {
   deployment_url: string;
   assistant_id: string;
-  user_id?: string;
   thread_id?: string | null;
 }) => Promise<AgentHeaders> | AgentHeaders;
 
@@ -54,7 +53,6 @@ export interface AgentProviderProps {
   children: ReactNode;
   deployment_url: string;
   assistant_id: string;
-  user_id?: string;
   headers?: AgentHeaders;
   resolve_headers?: ResolveAgentHeaders;
   renderers?: AgentRendererRegistry;
@@ -67,7 +65,6 @@ export interface AgentContextValue {
   client: Client<AgentThreadState>;
   deployment_url: string;
   assistant_id: string;
-  user_id?: string;
   thread_id: string | null;
   set_thread_id: (thread_id: string | null) => void;
   new_thread: () => void;

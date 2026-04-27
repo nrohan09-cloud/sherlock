@@ -57,6 +57,22 @@ export function extractTextContent(message: Message): string {
     .join("\n");
 }
 
+export function formatUnknownValue(value: unknown): string {
+  if (value == null) {
+    return "";
+  }
+
+  if (typeof value === "string") {
+    return value;
+  }
+
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
 export function getToolCalls(message: Message): Array<{
   id: string;
   name: string;

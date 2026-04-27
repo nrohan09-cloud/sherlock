@@ -8,9 +8,9 @@ import {
 type ExampleConfig = {
   deployment_url: string;
   assistant_id: string;
-  user_id: string;
   database_id: string;
   api_key: string;
+  bearer_token: string;
   auth_scheme: string;
 };
 
@@ -19,9 +19,9 @@ const STORAGE_KEY = "agent-ui-vite-example-config";
 const defaultConfig: ExampleConfig = {
   deployment_url: "https://deep-analyst-agent.onrender.com",
   assistant_id: "my_agent",
-  user_id: "demo_user",
   database_id: "rms_dev",
   api_key: "",
+  bearer_token: "",
   auth_scheme: "langsmith",
 };
 
@@ -137,20 +137,6 @@ export default function App() {
           </label>
 
           <label className="host-field">
-            <span>User ID</span>
-            <input
-              value={config.user_id}
-              onChange={(event) =>
-                setConfig((current) => ({
-                  ...current,
-                  user_id: event.target.value,
-                }))
-              }
-              placeholder="demo_user"
-            />
-          </label>
-
-          <label className="host-field">
             <span>Database ID</span>
             <input
               value={config.database_id}
@@ -179,6 +165,20 @@ export default function App() {
           </label>
 
           <label className="host-field">
+            <span>Bearer token</span>
+            <input
+              value={config.bearer_token}
+              onChange={(event) =>
+                setConfig((current) => ({
+                  ...current,
+                  bearer_token: event.target.value,
+                }))
+              }
+              placeholder="eyJ..."
+            />
+          </label>
+
+          <label className="host-field">
             <span>Auth scheme header</span>
             <input
               value={config.auth_scheme}
@@ -199,7 +199,6 @@ export default function App() {
           <AgentProvider
             deployment_url={config.deployment_url}
             assistant_id={config.assistant_id}
-            user_id={config.user_id || undefined}
             run_context={
               config.database_id.trim()
                 ? { database_id: config.database_id.trim() }
@@ -211,10 +210,17 @@ export default function App() {
                 : undefined
             }
             resolve_headers={
-              config.api_key
-                ? async () => ({
-                    "X-Api-Key": config.api_key,
-                  })
+              config.api_key.trim() || config.bearer_token.trim()
+                ? async () => {
+                    const nextHeaders: Record<string, string> = {};
+                    if (config.api_key.trim()) {
+                      nextHeaders["X-Api-Key"] = config.api_key.trim();
+                    }
+                    if (config.bearer_token.trim()) {
+                      nextHeaders.Authorization = `Bearer ${config.bearer_token.trim()}`;
+                    }
+                    return nextHeaders;
+                  }
                 : undefined
             }
             renderers={{

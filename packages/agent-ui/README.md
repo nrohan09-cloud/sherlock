@@ -2,7 +2,7 @@
 
 Reusable React UI for LangGraph-backed agents. This package is designed for:
 
-- host-owned `deployment_url`, `assistant_id`, and `user_id`
+- host-owned `deployment_url` and `assistant_id`
 - host-owned LangGraph runtime context such as `database_id`
 - streaming chat and thread history
 - a drop-in widget plus composable primitives
@@ -30,7 +30,6 @@ export function AnalystAgent() {
     <AgentProvider
       deployment_url={process.env.NEXT_PUBLIC_LANGGRAPH_URL!}
       assistant_id="my_agent"
-      user_id="user_123"
       run_context={{
         database_id: process.env.NEXT_PUBLIC_LANGGRAPH_DATABASE_ID,
       }}
@@ -62,7 +61,6 @@ export function CustomAgentLayout() {
     <AgentProvider
       deployment_url="http://127.0.0.1:2024"
       assistant_id="my_agent"
-      user_id="user_123"
     >
       <div style={{ display: "grid", gridTemplateColumns: "280px 1fr 320px", gap: 16 }}>
         <AgentThreadList />

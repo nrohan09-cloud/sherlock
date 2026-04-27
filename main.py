@@ -18,6 +18,7 @@ from deepagents.backends import CompositeBackend, FilesystemBackend, StoreBacken
 from langgraph.store.postgres import PostgresStore
 from langgraph.checkpoint.postgres import PostgresSaver
 from llm_factory import create_llm
+from rls_sql_database import RlsSQLDatabase, scoped_rls_identity
 from settings import normalize_sql_database_url, settings
 from rich.console import Console
 from rich.panel import Panel
@@ -144,18 +145,36 @@ def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
     return None
 
 
-def _resolve_user_id_from_runtime(runtime: object) -> str:
-    """Resolve user id from runtime context/config with a stable fallback."""
-    user_id = _resolve_runtime_context_value(runtime, "user_id")
-    if user_id is not None:
-        return _sanitize_namespace_component(user_id)
-
+def _resolve_authenticated_user_id_from_runtime(runtime: object) -> str | None:
+    """Resolve a server-verified Supabase user id from LangGraph auth config."""
     configurable = _resolve_runtime_configurable(runtime)
-    user_id = configurable.get("user_id")
-    if user_id is not None:
-        return _sanitize_namespace_component(user_id)
+    permissions = configurable.get("langgraph_auth_permissions")
+    if not isinstance(permissions, (list, tuple, set)) or "supabase:authenticated" not in permissions:
+        return None
+
+    user_id = configurable.get("langgraph_auth_user_id")
+    if user_id is None:
+        return None
+
+    user_id_text = str(user_id).strip()
+    return user_id_text or None
+
+
+def _resolve_user_id_from_runtime(runtime: object) -> str:
+    """Resolve user id from verified auth state with a stable fallback."""
+    verified_user_id = _resolve_authenticated_user_id_from_runtime(runtime)
+    if verified_user_id is not None:
+        return _sanitize_namespace_component(verified_user_id)
 
     return "anonymous"
+
+
+def _resolve_rls_user_id_from_runtime(runtime: object) -> str | None:
+    """Resolve the raw verified user id used for database RLS identity."""
+    verified_user_id = _resolve_authenticated_user_id_from_runtime(runtime)
+    if verified_user_id is not None:
+        return verified_user_id
+    return None
 
 
 def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
@@ -207,7 +226,7 @@ def _get_sql_toolkit_llm():
 
 def _build_sql_toolkit_bundle(cache_key: str, sql_database_url: str) -> SqlToolkitBundle:
     """Create a toolkit bundle bound to one concrete SQL database URL."""
-    db = SQLDatabase.from_uri(
+    db = RlsSQLDatabase.from_uri(
         sql_database_url,
         sample_rows_in_table_info=3,
     )
@@ -249,7 +268,8 @@ def _invoke_runtime_sql_tool(tool_name: str, runtime: ToolRuntime, payload: dict
     try:
         sql_tools = _get_runtime_sql_tools(runtime)
         tool = sql_tools[tool_name]
-        return tool.invoke(payload)
+        with scoped_rls_identity(_resolve_rls_user_id_from_runtime(runtime)):
+            return tool.invoke(payload)
     except Exception as exc:
         return f"Database tool unavailable: {exc}"
 

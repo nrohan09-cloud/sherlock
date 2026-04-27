@@ -1,6 +1,6 @@
 {
   "name": "@nrohan09/agent-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Plug-and-play React UI for LangGraph-backed agents",
   "author": "Rohan <nrohan09@gmail.com>",
   "license": "MIT",

@@ -7,7 +7,6 @@ type AgentRunContext = Record<string, unknown>;
 type ResolveAgentHeaders = (input: {
     deployment_url: string;
     assistant_id: string;
-    user_id?: string;
     thread_id?: string | null;
 }) => Promise<AgentHeaders> | AgentHeaders;
 interface AgentUiBlock {
@@ -44,7 +43,6 @@ interface AgentProviderProps {
     children: ReactNode;
     deployment_url: string;
     assistant_id: string;
-    user_id?: string;
     headers?: AgentHeaders;
     resolve_headers?: ResolveAgentHeaders;
     renderers?: AgentRendererRegistry;
@@ -56,7 +54,6 @@ interface AgentContextValue {
     client: Client<AgentThreadState>;
     deployment_url: string;
     assistant_id: string;
-    user_id?: string;
     thread_id: string | null;
     set_thread_id: (thread_id: string | null) => void;
     new_thread: () => void;
@@ -81,7 +78,7 @@ interface AgentContextValue {
     run_config?: Config;
 }
 
-declare function AgentProvider({ children, deployment_url, assistant_id, user_id, headers, resolve_headers, renderers, initial_thread_id, run_context, run_config, }: AgentProviderProps): react_jsx_runtime.JSX.Element;
+declare function AgentProvider({ children, deployment_url, assistant_id, headers, resolve_headers, renderers, initial_thread_id, run_context, run_config, }: AgentProviderProps): react_jsx_runtime.JSX.Element;
 declare function useAgent(): AgentContextValue;
 
 interface AgentWidgetProps {

@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import type { Message } from "@langchain/langgraph-sdk";
 import { useAgent } from "./agent-provider";
 import type { AgentRendererProps, AgentUiBlock } from "./types";
-import { extractTextContent, getToolCalls } from "./utils";
+import { extractTextContent, formatUnknownValue, getToolCalls } from "./utils";
 
 function DefaultBlockRenderer({ block }: AgentRendererProps) {
   if (block.type === "text" || block.type === "markdown") {
@@ -20,6 +20,37 @@ function AgentUiBlockRenderer({ block, message }: { block: AgentUiBlock; message
   return <Renderer block={block} message={message} />;
 }
 
+function ToolResult({ message }: { message: Message }) {
+  if (message.type !== "tool") {
+    return null;
+  }
+
+  const artifact = "artifact" in message ? message.artifact : undefined;
+  const artifactContent = formatUnknownValue(artifact);
+
+  return (
+    <div className="da-tool-list">
+      <div className="da-tool-card">
+        <div className="da-tool-card__row">
+          <div className="da-tool-card__name">{message.name ?? "tool"}</div>
+          {message.status ? (
+            <span className={`da-tool-status da-tool-status--${message.status}`}>{message.status}</span>
+          ) : null}
+        </div>
+
+        <div className="da-tool-card__meta">Call ID: {message.tool_call_id}</div>
+
+        {artifactContent ? (
+          <div className="da-tool-artifact">
+            <div className="da-tool-artifact__label">Artifact</div>
+            <pre className="da-tool-artifact__content">{artifactContent}</pre>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function AgentMessage({ message }: { message: Message }) {
   const { interrupt, ui } = useAgent();
   const content = extractTextContent(message);
@@ -30,11 +61,19 @@ function AgentMessage({ message }: { message: Message }) {
     <article className={`da-message da-message--${message.type}`}>
       <header className="da-message__header">
         <span className="da-message__role">
-          {message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type}
+          {message.type === "human"
+            ? "You"
+            : message.type === "ai"
+              ? "Agent"
+              : message.type === "tool"
+                ? "Tool"
+                : message.type}
         </span>
       </header>
 
       {content ? <div className="da-message__body">{content}</div> : null}
+
+      {message.type === "tool" ? <ToolResult message={message} /> : null}
 
       {toolCalls.length > 0 ? (
         <div className="da-tool-list">
@@ -141,7 +180,7 @@ export function AgentChatPanel() {
   const { is_loading, is_thread_loading, messages, todos } = useAgent();
 
   const orderedMessages = useMemo(() => {
-    return messages.filter((message) => message.type !== "tool");
+    return messages.filter((message) => message.type !== "remove");
   }, [messages]);
 
   return (

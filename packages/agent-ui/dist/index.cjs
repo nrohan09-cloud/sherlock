@@ -73,6 +73,19 @@ function extractTextContent(message) {
     }
   }).filter(Boolean).join("\n");
 }
+function formatUnknownValue(value) {
+  if (value == null) {
+    return "";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
 function getToolCalls(message) {
   const toolCalls = [];
   const aiMessage = message.type === "ai" ? message : null;
@@ -179,7 +192,6 @@ function AgentProvider({
   children,
   deployment_url,
   assistant_id,
-  user_id,
   headers,
   resolve_headers,
   renderers,
@@ -194,17 +206,15 @@ function AgentProvider({
   const requestContextRef = (0, import_react2.useRef)({
     assistant_id,
     deployment_url,
-    thread_id: initial_thread_id,
-    user_id
+    thread_id: initial_thread_id
   });
   (0, import_react2.useEffect)(() => {
     requestContextRef.current = {
       assistant_id,
       deployment_url,
-      thread_id: threadId,
-      user_id
+      thread_id: threadId
     };
-  }, [assistant_id, deployment_url, threadId, user_id]);
+  }, [assistant_id, deployment_url, threadId]);
   const client = (0, import_react2.useMemo)(() => {
     return new import_langgraph_sdk.Client({
       apiUrl: deployment_url,
@@ -216,8 +226,7 @@ function AgentProvider({
         const nextHeaders = await resolve_headers({
           assistant_id: requestContextRef.current.assistant_id,
           deployment_url: requestContextRef.current.deployment_url,
-          thread_id: requestContextRef.current.thread_id,
-          user_id: requestContextRef.current.user_id
+          thread_id: requestContextRef.current.thread_id
         });
         return {
           ...init,
@@ -251,11 +260,8 @@ function AgentProvider({
     const nextContext = {
       ...run_context ?? {}
     };
-    if (user_id) {
-      nextContext.user_id = user_id;
-    }
     return Object.keys(nextContext).length > 0 ? nextContext : void 0;
-  }, [run_context, user_id]);
+  }, [run_context]);
   const submitRuntimeOptions = (0, import_react2.useMemo)(
     () => buildSubmitRuntimeOptions(run_config, runContext),
     [runContext, run_config]
@@ -315,7 +321,6 @@ function AgentProvider({
     client,
     deployment_url,
     assistant_id,
-    user_id,
     thread_id: threadId,
     set_thread_id: (nextThreadId) => {
       (0, import_react2.startTransition)(() => {
@@ -370,14 +375,36 @@ function AgentUiBlockRenderer({ block, message }) {
   const Renderer = renderers[block.type] ?? DefaultBlockRenderer;
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Renderer, { block, message });
 }
+function ToolResult({ message }) {
+  if (message.type !== "tool") {
+    return null;
+  }
+  const artifact = "artifact" in message ? message.artifact : void 0;
+  const artifactContent = formatUnknownValue(artifact);
+  return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-list", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card__row", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-card__name", children: message.name ?? "tool" }),
+      message.status ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `da-tool-status da-tool-status--${message.status}`, children: message.status }) : null
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card__meta", children: [
+      "Call ID: ",
+      message.tool_call_id
+    ] }),
+    artifactContent ? /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-artifact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-artifact__label", children: "Artifact" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("pre", { className: "da-tool-artifact__content", children: artifactContent })
+    ] }) : null
+  ] }) });
+}
 function AgentMessage({ message }) {
   const { interrupt, ui } = useAgent();
   const content = extractTextContent(message);
   const toolCalls = getToolCalls(message);
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("article", { className: `da-message da-message--${message.type}`, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("header", { className: "da-message__header", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "da-message__role", children: message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("header", { className: "da-message__header", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "da-message__role", children: message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type === "tool" ? "Tool" : message.type }) }),
     content ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-message__body", children: content }) : null,
+    message.type === "tool" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(ToolResult, { message }) : null,
     toolCalls.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card", children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-card__name", children: toolCall.name }),
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("pre", { className: "da-tool-card__args", children: JSON.stringify(toolCall.args, null, 2) })
@@ -459,7 +486,7 @@ function AgentComposer() {
 function AgentChatPanel() {
   const { is_loading, is_thread_loading, messages, todos } = useAgent();
   const orderedMessages = (0, import_react3.useMemo)(() => {
-    return messages.filter((message) => message.type !== "tool");
+    return messages.filter((message) => message.type !== "remove");
   }, [messages]);
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "da-panel da-chat-panel", children: [
     /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-panel__header", children: [

@@ -16,10 +16,12 @@ dependencies = [
     "langgraph-cli[inmem]>=0.4.12",
     "langgraph-checkpoint-postgres>=3.0.0",
     "psycopg[binary,pool]>=3.2.9",
+    "PyJWT[crypto]>=2.10.1",
+    "httpx>=0.28.1",
     "rich>=14.3.3",
     "google-cloud-bigquery>=3.40.1",
     "google-api-core>=2.30.0",
 ]
 
 [tool.setuptools]
-py-modules = ["main", "settings", "llm_factory"]
+py-modules = ["main", "settings", "llm_factory", "auth", "rls_sql_database", "prompts"]
