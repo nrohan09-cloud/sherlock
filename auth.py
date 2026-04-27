@@ -230,11 +230,18 @@ async def inject_verified_user_into_run_context(
     if _SUPABASE_AUTH_PERMISSION not in ctx.permissions:
         return None
 
-    kwargs = value.setdefault("kwargs", {})
-    context = kwargs.get("context")
+    context = value.get("context")
     if not isinstance(context, dict):
         context = {}
-        kwargs["context"] = context
+        value["context"] = context
     context["user_id"] = ctx.user.identity
+
+    # Compatibility for older server payload shapes that nested run kwargs.
+    kwargs = value.setdefault("kwargs", {})
+    kwargs_context = kwargs.get("context")
+    if not isinstance(kwargs_context, dict):
+        kwargs_context = {}
+        kwargs["context"] = kwargs_context
+    kwargs_context["user_id"] = ctx.user.identity
 
     return None
