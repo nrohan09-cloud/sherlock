@@ -15,6 +15,7 @@ from settings import settings
 auth = Auth()
 
 _SUPABASE_AUTH_PERMISSION = "supabase:authenticated"
+_PUBLIC_GET_PATHS = frozenset({"/"})
 
 
 def _auth_config_error(detail: str) -> Auth.exceptions.HTTPException:
@@ -208,8 +209,12 @@ def _build_authenticated_user(claims: dict[str, Any]) -> Auth.types.MinimalUserD
 async def authenticate(
     authorization: str | None,
     method: str,
+    path: str,
 ) -> Auth.types.MinimalUserDict:
-    if method.upper() == "OPTIONS":
+    normalized_method = method.upper()
+    if normalized_method == "OPTIONS" or (
+        normalized_method == "GET" and path in _PUBLIC_GET_PATHS
+    ):
         return {
             "identity": "anonymous",
             "display_name": "anonymous",
