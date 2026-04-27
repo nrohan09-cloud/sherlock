@@ -146,7 +146,12 @@ def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
 
 
 def _resolve_authenticated_user_id_from_runtime(runtime: object) -> str | None:
-    """Resolve a server-verified Supabase user id from LangGraph auth config."""
+    """Resolve the server-verified Supabase user id from runtime context."""
+    context_user_id = _resolve_runtime_context_value(runtime, "user_id")
+    if context_user_id is not None:
+        user_id_text = str(context_user_id).strip()
+        return user_id_text or None
+
     configurable = _resolve_runtime_configurable(runtime)
     permissions = configurable.get("langgraph_auth_permissions")
     if not isinstance(permissions, (list, tuple, set)) or "supabase:authenticated" not in permissions:
@@ -266,9 +271,13 @@ def _get_runtime_sql_tools(runtime: ToolRuntime) -> dict[str, BaseTool]:
 def _invoke_runtime_sql_tool(tool_name: str, runtime: ToolRuntime, payload: dict[str, object]):
     """Invoke one SQL toolkit tool against the runtime-selected database."""
     try:
+        rls_user_id = _resolve_rls_user_id_from_runtime(runtime)
+        if not rls_user_id:
+            return "Database tool unavailable: authenticated Supabase user identity is required for RLS."
+
         sql_tools = _get_runtime_sql_tools(runtime)
         tool = sql_tools[tool_name]
-        with scoped_rls_identity(_resolve_rls_user_id_from_runtime(runtime)):
+        with scoped_rls_identity(rls_user_id):
             return tool.invoke(payload)
     except Exception as exc:
         return f"Database tool unavailable: {exc}"
