@@ -62,15 +62,7 @@ class Settings(BaseSettings):
         description="Access token expiration time in minutes"
     )
     allowed_origins: List[str] = Field(
-        default=[
-            "http://localhost:3000",
-            "http://localhost:3001",
-            "http://localhost:8080",
-            "http://localhost:7123",
-            "http://localhost:7124",
-            "http://127.0.0.1:7123",
-            "http://127.0.0.1:7124",
-        ],
+        default=["*"],
         description="Allowed CORS origins"
     )
     
@@ -191,6 +183,23 @@ class Settings(BaseSettings):
         description="Timeout for Supabase auth server verification requests",
         validation_alias=AliasChoices("SUPABASE_AUTH_TIMEOUT_SECONDS", "supabase_auth_timeout_seconds"),
     )
+
+    # Proxy settings
+    langgraph_upstream_url: str = Field(
+        default="http://127.0.0.1:8123",
+        description="Internal LangGraph server URL used by the authenticated proxy",
+        validation_alias=AliasChoices("LANGGRAPH_UPSTREAM_URL", "langgraph_upstream_url"),
+    )
+    proxy_upstream_timeout_seconds: float = Field(
+        default=30.0,
+        description="Timeout for non-streaming proxy requests to the internal LangGraph server",
+        validation_alias=AliasChoices("PROXY_UPSTREAM_TIMEOUT_SECONDS", "proxy_upstream_timeout_seconds"),
+    )
+    proxy_health_timeout_seconds: float = Field(
+        default=2.0,
+        description="Timeout for proxy health checks against the internal LangGraph server",
+        validation_alias=AliasChoices("PROXY_HEALTH_TIMEOUT_SECONDS", "proxy_health_timeout_seconds"),
+    )
     
     # Analysis settings
     max_execution_time: int = Field(
@@ -249,6 +258,13 @@ class Settings(BaseSettings):
         text = str(v).strip()
         if not text:
             return None
+        return text.rstrip("/")
+
+    @validator("langgraph_upstream_url", pre=True)
+    def normalize_langgraph_upstream_url(cls, v):
+        text = str(v).strip()
+        if not text:
+            raise ValueError("langgraph_upstream_url cannot be empty")
         return text.rstrip("/")
 
     @validator("supabase_jwt_audience", pre=True)

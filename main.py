@@ -2,7 +2,6 @@ import os
 import sys
 import argparse
 import atexit
-import hashlib
 import json
 import re
 from collections import OrderedDict
@@ -19,7 +18,7 @@ from langgraph.store.postgres import PostgresStore
 from langgraph.checkpoint.postgres import PostgresSaver
 from llm_factory import create_llm
 from rls_sql_database import RlsSQLDatabase, scoped_rls_identity
-from settings import normalize_sql_database_url, settings
+from settings import settings
 from rich.console import Console
 from rich.panel import Panel
 from langchain.agents.middleware import FilesystemFileSearchMiddleware
@@ -122,18 +121,6 @@ def _close_sql_toolkit_bundle(bundle: SqlToolkitBundle) -> None:
         pass
 
 
-def _resolve_runtime_configurable(runtime: object) -> dict[str, object]:
-    """Extract LangGraph configurable values from runtime config."""
-    runtime_config = getattr(runtime, "config", None)
-    if not isinstance(runtime_config, dict):
-        return {}
-
-    configurable = runtime_config.get("configurable", {})
-    if not isinstance(configurable, dict):
-        return {}
-    return configurable
-
-
 def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
     """Extract one value from LangGraph runtime context."""
     runtime_context = getattr(runtime, "context", None)
@@ -148,20 +135,9 @@ def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
 def _resolve_authenticated_user_id_from_runtime(runtime: object) -> str | None:
     """Resolve the server-verified Supabase user id from runtime context."""
     context_user_id = _resolve_runtime_context_value(runtime, "user_id")
-    if context_user_id is not None:
-        user_id_text = str(context_user_id).strip()
-        return user_id_text or None
-
-    configurable = _resolve_runtime_configurable(runtime)
-    permissions = configurable.get("langgraph_auth_permissions")
-    if not isinstance(permissions, (list, tuple, set)) or "supabase:authenticated" not in permissions:
+    if context_user_id is None:
         return None
-
-    user_id = configurable.get("langgraph_auth_user_id")
-    if user_id is None:
-        return None
-
-    user_id_text = str(user_id).strip()
+    user_id_text = str(context_user_id).strip()
     return user_id_text or None
 
 
@@ -187,11 +163,6 @@ def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
     database_id_source = "context.database_id"
     database_id = _resolve_runtime_context_value(runtime, "database_id")
 
-    if database_id is None:
-        configurable = _resolve_runtime_configurable(runtime)
-        database_id = configurable.get("database_id")
-        database_id_source = "configurable.database_id"
-
     if database_id is not None:
         database_id_text = str(database_id).strip()
         if not database_id_text:
@@ -202,13 +173,6 @@ def _resolve_sql_database_target(runtime: object) -> tuple[str, str]:
             raise ValueError(f"Unknown database_id '{database_id_text}'.")
 
         return database_id_text, sql_database_url
-
-    configurable = _resolve_runtime_configurable(runtime)
-    raw_sql_database_url = configurable.get("sql_database_url")
-    normalized_sql_database_url = normalize_sql_database_url(raw_sql_database_url)
-    if normalized_sql_database_url:
-        hashed = hashlib.sha256(normalized_sql_database_url.encode("utf-8")).hexdigest()[:12]
-        return f"url:{hashed}", normalized_sql_database_url
 
     if settings.sql_database_url:
         return "__default__", settings.sql_database_url

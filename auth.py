@@ -1,4 +1,4 @@
-"""Supabase-backed LangGraph request authentication."""
+"""Supabase bearer-token verification for the authenticated proxy."""
 
 from __future__ import annotations
 
@@ -8,22 +8,17 @@ from typing import Any
 import httpx
 import jwt
 from jwt import InvalidTokenError, PyJWKClient
-from langgraph_sdk import Auth
+from starlette.exceptions import HTTPException
 
 from settings import settings
 
-auth = Auth()
 
-_SUPABASE_AUTH_PERMISSION = "supabase:authenticated"
-_PUBLIC_GET_PATHS = frozenset({"/"})
-
-
-def _auth_config_error(detail: str) -> Auth.exceptions.HTTPException:
-    return Auth.exceptions.HTTPException(status_code=500, detail=detail)
+def _auth_config_error(detail: str) -> HTTPException:
+    return HTTPException(status_code=500, detail=detail)
 
 
-def _unauthorized(detail: str = "Unauthorized") -> Auth.exceptions.HTTPException:
-    return Auth.exceptions.HTTPException(
+def _unauthorized(detail: str = "Unauthorized") -> HTTPException:
+    return HTTPException(
         status_code=401,
         detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
@@ -170,7 +165,7 @@ async def _verify_supabase_access_token(token: str) -> dict[str, Any]:
         if settings.supabase_jwt_secret:
             try:
                 return _verify_with_shared_secret(token, algorithm)
-            except Auth.exceptions.HTTPException:
+            except HTTPException:
                 if settings.supabase_url and api_key:
                     return await _verify_via_auth_server(token)
                 raise
@@ -178,13 +173,13 @@ async def _verify_supabase_access_token(token: str) -> dict[str, Any]:
 
     try:
         return _verify_with_jwks(token, algorithm)
-    except Auth.exceptions.HTTPException:
+    except HTTPException:
         if settings.supabase_url and api_key:
             return await _verify_via_auth_server(token)
         raise
 
 
-def _build_authenticated_user(claims: dict[str, Any]) -> Auth.types.MinimalUserDict:
+def _build_authenticated_user(claims: dict[str, Any]) -> dict[str, Any]:
     user_id = str(claims.get("sub") or "").strip()
     role = str(claims.get("role") or "").strip()
     if not user_id:
@@ -199,54 +194,16 @@ def _build_authenticated_user(claims: dict[str, Any]) -> Auth.types.MinimalUserD
         "identity": user_id,
         "display_name": display_name,
         "is_authenticated": True,
-        "permissions": ["authenticated", _SUPABASE_AUTH_PERMISSION],
+        "permissions": ["authenticated"],
         "auth_provider": "supabase",
         "email": email,
     }
 
 
-@auth.authenticate
-async def authenticate(
+async def verify_supabase_authorization(
     authorization: str | None,
-    method: str,
-    path: str,
-) -> Auth.types.MinimalUserDict:
-    normalized_method = method.upper()
-    if normalized_method == "OPTIONS" or (
-        normalized_method == "GET" and path in _PUBLIC_GET_PATHS
-    ):
-        return {
-            "identity": "anonymous",
-            "display_name": "anonymous",
-            "is_authenticated": False,
-            "permissions": [],
-        }
-
+) -> dict[str, Any]:
+    """Verify a Supabase bearer token and return the authenticated user."""
     token = _extract_bearer_token(authorization)
     claims = await _verify_supabase_access_token(token)
     return _build_authenticated_user(claims)
-
-
-@auth.on.threads.create_run
-async def inject_verified_user_into_run_context(
-    ctx: Auth.types.AuthContext,
-    value: Auth.types.on.threads.create_run.value,
-) -> None:
-    if _SUPABASE_AUTH_PERMISSION not in ctx.permissions:
-        return None
-
-    context = value.get("context")
-    if not isinstance(context, dict):
-        context = {}
-        value["context"] = context
-    context["user_id"] = ctx.user.identity
-
-    # Compatibility for older server payload shapes that nested run kwargs.
-    kwargs = value.setdefault("kwargs", {})
-    kwargs_context = kwargs.get("context")
-    if not isinstance(kwargs_context, dict):
-        kwargs_context = {}
-        kwargs["context"] = kwargs_context
-    kwargs_context["user_id"] = ctx.user.identity
-
-    return None

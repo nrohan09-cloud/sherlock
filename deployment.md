@@ -18,6 +18,8 @@ Use this file as the canonical deployment reference for later developers.
 - The Docker image copies the repo into `/deps/deep_analyst_agent`.
 - The Docker image sets `LANGSERVE_GRAPHS='{"my_agent": "/deps/deep_analyst_agent/main.py:agent"}'`.
 - The Docker image also sets `LANGGRAPH_STORE` to use OpenAI embeddings.
+- The Docker entrypoint starts LangGraph on `127.0.0.1:8123` and exposes `proxy.py` on Render's public port.
+- The public proxy verifies `Authorization: Bearer <Supabase access token>`, injects `context.user_id`, and scopes thread metadata by `user_id`.
 - The root URL should respond with `{"ok": true}` once the service is healthy.
 
 ## Prerequisites
@@ -43,7 +45,7 @@ Create a `Web Service` in Render with these settings:
 - Auto Deploy: recommended
 - Branch: whichever branch you want Render to deploy
 
-The service uses the Docker image entrypoint from `langgraph/langgraph-api`, so you should not add a custom start command unless you are intentionally changing the runtime model.
+The service uses this repository's Docker `ENTRYPOINT`; do not add a Render start command unless you are intentionally replacing the proxy runtime model.
 
 ## Environment Variables
 
@@ -52,6 +54,8 @@ Render does not read your local `.env`. Add environment variables in the Render 
 Required for startup:
 
 - `OPENAI_API_KEY`
+- `SUPABASE_URL`
+- one of `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_ANON_KEY`, or `SUPABASE_JWT_SECRET`
 
 Query database configuration:
 

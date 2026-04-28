@@ -4,9 +4,6 @@
     "my_agent": "./main.py:agent"
   },
   "env": "./.env",
-  "auth": {
-    "path": "./auth.py:auth"
-  },
   "store": {
     "index": {
       "embed": "openai:text-embedding-3-small",

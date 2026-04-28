@@ -24,4 +24,4 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["main", "settings", "llm_factory", "auth", "rls_sql_database", "prompts"]
+py-modules = ["main", "settings", "llm_factory", "auth", "proxy", "proxy_entrypoint", "rls_sql_database", "prompts"]
