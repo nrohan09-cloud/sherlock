@@ -163,6 +163,11 @@ class Settings(BaseSettings):
         description="Supabase publishable API key used for /auth/v1/user token verification fallback",
         validation_alias=AliasChoices("SUPABASE_PUBLISHABLE_KEY", "supabase_publishable_key"),
     )
+    supabase_auth_configs: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Server-side mapping of database_id to Supabase auth verification config",
+        validation_alias=AliasChoices("SUPABASE_AUTH_CONFIGS_JSON", "supabase_auth_configs"),
+    )
     supabase_jwks_url: Optional[str] = Field(
         default=None,
         description="Explicit Supabase JWKS URL. Defaults to <SUPABASE_URL>/auth/v1/.well-known/jwks.json",
@@ -313,6 +318,60 @@ class Settings(BaseSettings):
                 raise ValueError(f"database_urls[{database_id!r}] must be a non-empty database URL")
 
             normalized[database_id] = sql_database_url
+
+        return normalized
+
+    @validator("supabase_auth_configs", pre=True)
+    def parse_supabase_auth_configs(cls, v):
+        if v is None or v == "":
+            return {}
+
+        if isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except json.JSONDecodeError as exc:
+                raise ValueError("supabase_auth_configs must be a valid JSON object") from exc
+
+        if not isinstance(v, dict):
+            raise ValueError("supabase_auth_configs must be a JSON object mapping database_id to config")
+
+        normalized: dict[str, dict[str, Any]] = {}
+        url_keys = {"supabase_url", "supabase_jwks_url", "supabase_jwt_issuer"}
+        string_keys = {
+            "supabase_url",
+            "supabase_jwt_secret",
+            "supabase_anon_key",
+            "supabase_publishable_key",
+            "supabase_jwks_url",
+            "supabase_jwt_issuer",
+            "supabase_jwt_audience",
+        }
+
+        for raw_key, raw_config in v.items():
+            database_id = str(raw_key).strip()
+            if not database_id:
+                raise ValueError("supabase_auth_configs contains an empty database_id key")
+            if not isinstance(raw_config, dict):
+                raise ValueError(f"supabase_auth_configs[{database_id!r}] must be a JSON object")
+
+            config: dict[str, Any] = {}
+            for raw_config_key, raw_config_value in raw_config.items():
+                config_key = str(raw_config_key).strip()
+                if config_key not in string_keys:
+                    raise ValueError(
+                        f"supabase_auth_configs[{database_id!r}] contains unsupported key {config_key!r}"
+                    )
+                if raw_config_value is None:
+                    continue
+
+                text = str(raw_config_value).strip()
+                if not text:
+                    continue
+                if config_key in url_keys:
+                    text = text.rstrip("/")
+                config[config_key] = text
+
+            normalized[database_id] = config
 
         return normalized
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -54,6 +55,14 @@ class ProxyHTTPException(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+@dataclass(frozen=True)
+class AuthState:
+    """Verified request identity and target database."""
+
+    user_id: str
+    database_id: str | None
 
 
 @asynccontextmanager
@@ -116,16 +125,70 @@ def _require_object(value: Any, label: str) -> dict[str, Any]:
     return value
 
 
-def _merge_user_metadata(payload: dict[str, Any], user_id: str) -> None:
+def _normalize_database_id(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _database_id_from_payload(payload: Any) -> str | None:
+    if isinstance(payload, dict):
+        context = payload.get("context")
+        if isinstance(context, dict):
+            database_id = _normalize_database_id(context.get("database_id"))
+            if database_id:
+                return database_id
+
+        metadata = payload.get("metadata")
+        if isinstance(metadata, dict):
+            database_id = _normalize_database_id(metadata.get("database_id"))
+            if database_id:
+                return database_id
+
+        return _normalize_database_id(payload.get("database_id"))
+
+    if isinstance(payload, list):
+        database_ids = {
+            database_id
+            for item in payload
+            if (database_id := _database_id_from_payload(item))
+        }
+        if len(database_ids) == 1:
+            return next(iter(database_ids))
+        if len(database_ids) > 1:
+            raise ProxyHTTPException(400, "A batch request cannot mix database_id values.")
+
+    return None
+
+
+def _database_id_from_request(request: Request, body: bytes) -> str | None:
+    header_database_id = _normalize_database_id(request.headers.get("x-database-id"))
+    if header_database_id:
+        return header_database_id
+
+    if not body:
+        return None
+
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    return _database_id_from_payload(payload)
+
+
+def _merge_user_metadata(payload: dict[str, Any], auth_state: AuthState) -> None:
     metadata = payload.get("metadata")
     if metadata is None:
         metadata = {}
         payload["metadata"] = metadata
     metadata = _require_object(metadata, "metadata")
-    metadata["user_id"] = user_id
+    metadata["user_id"] = auth_state.user_id
+    if auth_state.database_id:
+        metadata["database_id"] = auth_state.database_id
 
 
-def _inject_verified_run_context(payload: dict[str, Any], user_id: str) -> None:
+def _inject_verified_run_context(payload: dict[str, Any], auth_state: AuthState) -> None:
     config = payload.get("config")
     if isinstance(config, dict) and isinstance(config.get("configurable"), dict):
         raise ProxyHTTPException(
@@ -138,7 +201,12 @@ def _inject_verified_run_context(payload: dict[str, Any], user_id: str) -> None:
         context = {}
         payload["context"] = context
     context = _require_object(context, "context")
-    context["user_id"] = user_id
+    context["user_id"] = auth_state.user_id
+    if auth_state.database_id:
+        existing_database_id = _normalize_database_id(context.get("database_id"))
+        if existing_database_id and existing_database_id != auth_state.database_id:
+            raise ProxyHTTPException(403, "Authenticated token does not match context.database_id.")
+        context["database_id"] = auth_state.database_id
 
 
 def _is_thread_collection_write(method: str, path: str) -> bool:
@@ -181,11 +249,14 @@ async def _fetch_thread(client: httpx.AsyncClient, thread_id: str) -> dict[str, 
     return data if isinstance(data, dict) else None
 
 
-async def _assert_thread_owner(client: httpx.AsyncClient, thread_id: str, user_id: str) -> None:
+async def _assert_thread_owner(client: httpx.AsyncClient, thread_id: str, auth_state: AuthState) -> None:
     thread = await _fetch_thread(client, thread_id)
     metadata = thread.get("metadata") if thread else None
     owner = metadata.get("user_id") if isinstance(metadata, dict) else None
-    if owner != user_id:
+    database_id = metadata.get("database_id") if isinstance(metadata, dict) else None
+    if owner != auth_state.user_id:
+        raise ProxyHTTPException(404, "Thread not found.")
+    if auth_state.database_id and database_id != auth_state.database_id:
         raise ProxyHTTPException(404, "Thread not found.")
 
 
@@ -197,7 +268,7 @@ def _is_blocked_path(path: str) -> bool:
 
 async def _prepare_json_body(
     request: Request,
-    user_id: str,
+    auth_state: AuthState,
     body: bytes,
 ) -> bytes:
     method = request.method.upper()
@@ -205,17 +276,17 @@ async def _prepare_json_body(
 
     if _is_thread_collection_write(method, path):
         payload = _require_object(_json_body_from_request(body), "thread create payload")
-        _merge_user_metadata(payload, user_id)
+        _merge_user_metadata(payload, auth_state)
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     if _is_thread_search(method, path):
         payload = _require_object(_json_body_from_request(body), "thread search payload")
-        _merge_user_metadata(payload, user_id)
+        _merge_user_metadata(payload, auth_state)
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     if _is_run_create(method, path):
         payload = _require_object(_json_body_from_request(body), "run payload")
-        _inject_verified_run_context(payload, user_id)
+        _inject_verified_run_context(payload, auth_state)
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     if _is_run_batch(method, path):
@@ -223,26 +294,29 @@ async def _prepare_json_body(
         if not isinstance(payload, list):
             raise ProxyHTTPException(400, "run batch payload must be a JSON array.")
         for item in payload:
-            _inject_verified_run_context(_require_object(item, "run batch item"), user_id)
+            _inject_verified_run_context(_require_object(item, "run batch item"), auth_state)
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     if request.method.upper() == "PATCH" and _thread_id_from_path(path):
         payload = _require_object(_json_body_from_request(body), "thread patch payload")
         if "metadata" in payload:
-            _merge_user_metadata(payload, user_id)
+            _merge_user_metadata(payload, auth_state)
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     return body
 
 
-async def _authorize_request(request: Request) -> str | JSONResponse:
+async def _authorize_request(request: Request, database_id: str | None) -> AuthState | JSONResponse:
     try:
-        user = await verify_supabase_authorization(request.headers.get("authorization"))
+        user = await verify_supabase_authorization(request.headers.get("authorization"), database_id)
     except HTTPException as exc:
         return _auth_error_response(exc)
     except Exception:
         return _json_error(500, "Unable to verify Supabase access token.")
-    return str(user["identity"])
+    return AuthState(
+        user_id=str(user["identity"]),
+        database_id=_normalize_database_id(user.get("database_id")),
+    )
 
 
 async def _health(request: Request) -> Response:
@@ -271,22 +345,27 @@ async def proxy_request(request: Request) -> Response:
     if _is_blocked_path(path):
         return _json_error(403, "This endpoint is not exposed through the authenticated proxy.")
 
-    user_id = await _authorize_request(request)
-    if isinstance(user_id, JSONResponse):
-        return user_id
+    body = await request.body()
+    try:
+        database_id = _database_id_from_request(request, body)
+    except ProxyHTTPException as exc:
+        return _json_error(exc.status_code, exc.detail)
+
+    auth_state = await _authorize_request(request, database_id)
+    if isinstance(auth_state, JSONResponse):
+        return auth_state
 
     client: httpx.AsyncClient = request.app.state.upstream
 
     thread_id = _thread_id_from_path(path)
     if thread_id:
         try:
-            await _assert_thread_owner(client, thread_id, user_id)
+            await _assert_thread_owner(client, thread_id, auth_state)
         except ProxyHTTPException as exc:
             return _json_error(exc.status_code, exc.detail)
 
-    body = await request.body()
     try:
-        body = await _prepare_json_body(request, user_id, body)
+        body = await _prepare_json_body(request, auth_state, body)
     except ProxyHTTPException as exc:
         return _json_error(exc.status_code, exc.detail)
 

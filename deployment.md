@@ -54,13 +54,13 @@ Render does not read your local `.env`. Add environment variables in the Render 
 Required for startup:
 
 - `OPENAI_API_KEY`
-- `SUPABASE_URL`
-- one of `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_ANON_KEY`, or `SUPABASE_JWT_SECRET`
+- `SUPABASE_AUTH_CONFIGS_JSON`
 
 Query database configuration:
 
 - Use `SQL_DATABASE_URL` for a single default database when the service should query one database.
 - Use `DATABASE_URLS_JSON` for a server-side mapping of `database_id` to database URL when the caller chooses the database per run.
+- Each `DATABASE_URLS_JSON` key should have a matching `SUPABASE_AUTH_CONFIGS_JSON` key when RLS is enforced with Supabase user tokens.
 
 Recommended explicit production settings:
 
@@ -136,46 +136,44 @@ This keeps real database URLs server-side and out of client-visible payloads.
 
 ## Supabase Auth for RLS
 
-If RMS sends Supabase user session tokens to the agent, configure the backend so it can verify those tokens server-side and derive the RLS user from the verified `sub` claim.
+If RMS sends Supabase user session tokens to the agent, configure the backend so it can verify those tokens server-side for the same `database_id` selected from `DATABASE_URLS_JSON`.
 
-Set:
+Use one canonical JSON map:
 
 ```bash
-SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_AUTH_CONFIGS_JSON='{
+  "rms_dev": {
+    "supabase_url": "https://<dev-project-ref>.supabase.co",
+    "supabase_anon_key": "<dev-anon-key>"
+  },
+  "rms_prod": {
+    "supabase_url": "https://<prod-project-ref>.supabase.co",
+    "supabase_anon_key": "<prod-anon-key>"
+  }
+}'
 ```
 
-Then choose one verification mode:
+Each key must match a `database_id` from `DATABASE_URLS_JSON`. Add more entries to support more databases.
 
-1. Asymmetric JWT signing or JWKS verification:
+Supported per-database keys:
 
-```bash
-SUPABASE_URL=https://<project-ref>.supabase.co
-```
-
-Optional override:
-
-```bash
-SUPABASE_JWKS_URL=https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json
-```
-
-2. Legacy/shared-secret verification:
-
-```bash
-SUPABASE_JWT_SECRET=<supabase-jwt-secret>
-```
-
-3. Auth-server verification fallback:
-
-```bash
-SUPABASE_PUBLISHABLE_KEY=<supabase-publishable-key>
-# or
-SUPABASE_ANON_KEY=<supabase-anon-key>
+```json
+{
+  "supabase_url": "https://<project-ref>.supabase.co",
+  "supabase_anon_key": "<anon-key>",
+  "supabase_publishable_key": "<publishable-key>",
+  "supabase_jwt_secret": "<legacy-jwt-secret>",
+  "supabase_jwks_url": "https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json",
+  "supabase_jwt_issuer": "https://<project-ref>.supabase.co/auth/v1",
+  "supabase_jwt_audience": "authenticated"
+}
 ```
 
 The host app should send:
 
 ```http
 Authorization: Bearer <supabase-user-access-token>
+X-Database-Id: <database_id>
 ```
 
 When a valid Supabase token is present, the backend derives the RLS and memory identity from the verified token `sub`, not from a client-supplied `user_id`.
