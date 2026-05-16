@@ -477,20 +477,30 @@ function firstString(...values) {
   }
   return void 0;
 }
-function textFromUnknown(value) {
+function textFromUnknown(value, seen = /* @__PURE__ */ new WeakSet(), depth = 0) {
   if (typeof value === "string") {
     return value;
   }
+  if (value === null || value === void 0 || depth > 8) {
+    return void 0;
+  }
   if (Array.isArray(value)) {
-    const text = value.map(textFromUnknown).filter((item) => Boolean(item)).join(" ");
+    if (seen.has(value)) {
+      return void 0;
+    }
+    seen.add(value);
+    const text = value.map((item) => textFromUnknown(item, seen, depth + 1)).filter((item) => Boolean(item)).join(" ");
     return text || void 0;
   }
   const record = asRecord(value);
-  return firstString(
-    record.text,
-    record.content,
-    textFromUnknown(record.content)
-  );
+  if (!hasKeys(record)) {
+    return void 0;
+  }
+  if (seen.has(value)) {
+    return void 0;
+  }
+  seen.add(value);
+  return firstString(record.text, record.content) ?? textFromUnknown(record.content, seen, depth + 1);
 }
 function compactThreadTitle(text) {
   const normalized = text?.replace(/<thought>[\s\S]*?<\/thought>/gi, " ").replace(/\s+/g, " ").trim();

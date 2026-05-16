@@ -88,24 +88,45 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
-function textFromUnknown(value: unknown): string | undefined {
+function textFromUnknown(
+  value: unknown,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): string | undefined {
   if (typeof value === "string") {
     return value;
   }
 
+  if (value === null || value === undefined || depth > 8) {
+    return undefined;
+  }
+
   if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return undefined;
+    }
+    seen.add(value);
+
     const text = value
-      .map(textFromUnknown)
+      .map((item) => textFromUnknown(item, seen, depth + 1))
       .filter((item): item is string => Boolean(item))
       .join(" ");
     return text || undefined;
   }
 
   const record = asRecord(value);
-  return firstString(
-    record.text,
-    record.content,
-    textFromUnknown(record.content),
+  if (!hasKeys(record)) {
+    return undefined;
+  }
+
+  if (seen.has(value)) {
+    return undefined;
+  }
+  seen.add(value);
+
+  return (
+    firstString(record.text, record.content) ??
+    textFromUnknown(record.content, seen, depth + 1)
   );
 }
 
