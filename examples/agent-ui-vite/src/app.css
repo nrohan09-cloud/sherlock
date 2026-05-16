@@ -17,6 +17,7 @@ body {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
 }
@@ -87,7 +88,7 @@ textarea {
 
 .host-settings-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -103,7 +104,12 @@ textarea {
   font-weight: 600;
 }
 
-.host-field input {
+.host-field--wide {
+  grid-column: span 2;
+}
+
+.host-field input,
+.host-field select {
   width: 100%;
   min-height: 48px;
   border: 1px solid rgba(73, 54, 29, 0.18);
@@ -127,10 +133,73 @@ textarea {
   transform: translateY(-1px);
 }
 
+.host-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.58;
+  transform: none;
+}
+
 .host-button--ghost {
   border-color: rgba(66, 51, 28, 0.16);
   background: transparent;
   color: #1b1710;
+}
+
+.host-auth-panel {
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid rgba(73, 54, 29, 0.14);
+}
+
+.host-auth-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.host-auth-panel h3 {
+  margin: 4px 0 0;
+  font-size: 18px;
+}
+
+.host-auth-status {
+  max-width: 360px;
+  overflow: hidden;
+  border: 1px solid rgba(73, 54, 29, 0.16);
+  border-radius: 999px;
+  color: #655a4e;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 8px 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-auth-status.is-signed-in {
+  border-color: rgba(29, 93, 88, 0.22);
+  background: rgba(29, 93, 88, 0.08);
+  color: #1d5d58;
+}
+
+.host-auth-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: end;
+}
+
+.host-auth-form__actions {
+  display: flex;
+  gap: 10px;
+}
+
+.host-auth-error {
+  margin-top: 12px;
+  color: #a23b32;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .host-embed-panel {
@@ -178,6 +247,14 @@ textarea {
   .host-settings-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .host-auth-form {
+    grid-template-columns: 1fr;
+  }
+
+  .host-auth-form__actions {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 720px) {
@@ -192,5 +269,24 @@ textarea {
 
   .host-settings-grid {
     grid-template-columns: 1fr;
+  }
+
+  .host-field--wide {
+    grid-column: span 1;
+  }
+
+  .host-auth-panel__header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .host-auth-status {
+    max-width: 100%;
+    width: 100%;
+  }
+
+  .host-auth-form__actions,
+  .host-auth-form__actions .host-button {
+    width: 100%;
   }
 }

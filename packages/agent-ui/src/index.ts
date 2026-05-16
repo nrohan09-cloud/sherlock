@@ -1,5 +1,5 @@
 export { AgentProvider, useAgent } from "./agent-provider";
-export { AgentWidget } from "./agent-widget";
+export { AgentToolDisplayModeToggle, AgentWidget } from "./agent-widget";
 export type { AgentWidgetProps } from "./agent-widget";
 export { AgentChatPanel, AgentComposer } from "./agent-chat-panel";
 export { AgentThreadList } from "./agent-thread-list";
@@ -16,4 +16,5 @@ export type {
   AgentTodoItem,
   AgentUiBlock,
   ResolveAgentHeaders,
+  ToolDisplayMode,
 } from "./types";

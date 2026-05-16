@@ -30,6 +30,7 @@ export function AnalystAgent() {
     <AgentProvider
       deployment_url={process.env.NEXT_PUBLIC_LANGGRAPH_URL!}
       assistant_id="my_agent"
+      tool_display_mode="summary"
       run_context={{
         database_id: process.env.NEXT_PUBLIC_LANGGRAPH_DATABASE_ID,
       }}
@@ -44,6 +45,8 @@ export function AnalystAgent() {
 ```
 
 Use `run_context` for runtime values that the agent should receive on each run. Avoid putting these values under `run_config.configurable`; newer LangGraph APIs use `context` for long-lived runtime state.
+
+Set `tool_display_mode="summary"` to show safe, non-technical working-status updates for tool inputs/results, such as brief "Checking..." or "Reviewing..." progress notes. Use `tool_display_mode="raw"` only for trusted users who are allowed to inspect raw tool arguments and outputs. The provider also sends the same value as `context.tool_display_mode`.
 
 ## Composable usage
 

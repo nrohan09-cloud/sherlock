@@ -13,6 +13,7 @@ import {
 } from "react";
 
 // src/utils.ts
+var TOOL_DISPLAY_METADATA_KEY = "tool_display";
 function isUuid(value) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
@@ -63,16 +64,36 @@ function formatUnknownValue(value) {
     return String(value);
   }
 }
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function getToolDisplayMetadata(message) {
+  const messageRecord = message;
+  return asRecord(messageRecord.additional_kwargs?.[TOOL_DISPLAY_METADATA_KEY]);
+}
+function getToolOutputSummary(message) {
+  const metadata = getToolDisplayMetadata(message);
+  const summary = metadata?.output_summary;
+  return typeof summary === "string" && summary.trim() ? summary : null;
+}
+function getToolInputSummary(message, toolCallId) {
+  const metadata = getToolDisplayMetadata(message);
+  const inputSummaries = asRecord(metadata?.input_summaries);
+  const summary = inputSummaries?.[toolCallId];
+  return typeof summary === "string" && summary.trim() ? summary : void 0;
+}
 function getToolCalls(message) {
   const toolCalls = [];
   const aiMessage = message.type === "ai" ? message : null;
   if (Array.isArray(message.additional_kwargs?.tool_calls)) {
     for (const toolCall of message.additional_kwargs.tool_calls) {
       const toolCallRecord = toolCall;
+      const id = toolCallRecord.id ?? createMessageId();
       toolCalls.push({
-        id: toolCallRecord.id ?? createMessageId(),
+        id,
         name: toolCallRecord.function?.name ?? "tool",
-        args: toolCallRecord.function?.arguments ?? {}
+        args: toolCallRecord.function?.arguments ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -81,10 +102,12 @@ function getToolCalls(message) {
       if (!toolCall?.name) {
         continue;
       }
+      const id = toolCall.id ?? createMessageId();
       toolCalls.push({
-        id: toolCall.id ?? createMessageId(),
+        id,
         name: toolCall.name,
-        args: toolCall.args ?? {}
+        args: toolCall.args ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -99,10 +122,12 @@ function getToolCalls(message) {
       if (blockType !== "tool_use") {
         continue;
       }
+      const id = typeof typedBlock.id === "string" ? typedBlock.id : createMessageId();
       toolCalls.push({
-        id: typeof typedBlock.id === "string" ? typedBlock.id : createMessageId(),
+        id,
         name: typeof typedBlock.name === "string" ? typedBlock.name : "tool",
-        args: typedBlock.input ?? {}
+        args: typedBlock.input ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -133,6 +158,10 @@ function buildThreadListItem(thread) {
 // src/agent-provider.tsx
 import { jsx } from "react/jsx-runtime";
 var AgentContext = createContext(null);
+var TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
+function normalizeToolDisplayMode(value) {
+  return value === "raw" ? "raw" : "summary";
+}
 async function mergeHeaders(requestHeaders, baseHeaders, resolvedHeaders) {
   const headers = new Headers(requestHeaders);
   for (const [key, value] of Object.entries(baseHeaders)) {
@@ -174,17 +203,25 @@ function AgentProvider({
   renderers,
   initial_thread_id = null,
   run_context,
-  run_config
+  run_config,
+  tool_display_mode,
+  allow_tool_display_mode_toggle = false
 }) {
   const [threadId, setThreadId] = useState(initial_thread_id);
   const [threads, setThreads] = useState([]);
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [threadsError, setThreadsError] = useState(null);
+  const [selectedToolDisplayMode, setSelectedToolDisplayMode] = useState(
+    () => normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode)
+  );
   const requestContextRef = useRef({
     assistant_id,
     deployment_url,
     thread_id: initial_thread_id
   });
+  useEffect(() => {
+    setSelectedToolDisplayMode(normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode));
+  }, [run_context, tool_display_mode]);
   useEffect(() => {
     requestContextRef.current = {
       assistant_id,
@@ -192,10 +229,17 @@ function AgentProvider({
       thread_id: threadId
     };
   }, [assistant_id, deployment_url, threadId]);
+  const clientHeaders = useMemo(
+    () => ({
+      ...headers ?? {},
+      [TOOL_DISPLAY_MODE_HEADER]: selectedToolDisplayMode
+    }),
+    [headers, selectedToolDisplayMode]
+  );
   const client = useMemo(() => {
     return new Client({
       apiUrl: deployment_url,
-      defaultHeaders: headers,
+      defaultHeaders: clientHeaders,
       onRequest: async (_url, init) => {
         if (!resolve_headers) {
           return init;
@@ -207,11 +251,11 @@ function AgentProvider({
         });
         return {
           ...init,
-          headers: await mergeHeaders(init.headers, headers ?? {}, nextHeaders)
+          headers: await mergeHeaders(init.headers, clientHeaders, nextHeaders)
         };
       }
     });
-  }, [deployment_url, headers, resolve_headers]);
+  }, [clientHeaders, deployment_url, resolve_headers]);
   const refreshThreads = useCallback(async () => {
     setThreadsLoading(true);
     setThreadsError(null);
@@ -235,10 +279,11 @@ function AgentProvider({
   }, [refreshThreads]);
   const runContext = useMemo(() => {
     const nextContext = {
-      ...run_context ?? {}
+      ...run_context ?? {},
+      tool_display_mode: selectedToolDisplayMode
     };
     return Object.keys(nextContext).length > 0 ? nextContext : void 0;
-  }, [run_context]);
+  }, [run_context, selectedToolDisplayMode]);
   const submitRuntimeOptions = useMemo(
     () => buildSubmitRuntimeOptions(run_config, runContext),
     [runContext, run_config]
@@ -323,7 +368,10 @@ function AgentProvider({
     refresh_threads: refreshThreads,
     renderers: renderers ?? {},
     run_context,
-    run_config
+    run_config,
+    tool_display_mode: selectedToolDisplayMode,
+    set_tool_display_mode: (mode) => setSelectedToolDisplayMode(normalizeToolDisplayMode(mode)),
+    allow_tool_display_mode_toggle
   };
   return /* @__PURE__ */ jsx(AgentContext.Provider, { value: contextValue, children });
 }
@@ -341,6 +389,7 @@ import { useEffect as useEffect2 } from "react";
 // src/agent-chat-panel.tsx
 import { useMemo as useMemo2, useState as useState2 } from "react";
 import { jsx as jsx2, jsxs } from "react/jsx-runtime";
+var SUMMARY_UNAVAILABLE = "Checking the information needed to continue.";
 function DefaultBlockRenderer({ block }) {
   if (block.type === "text" || block.type === "markdown") {
     return /* @__PURE__ */ jsx2("div", { className: "da-block da-block--text", children: String(block.text ?? "") });
@@ -353,8 +402,18 @@ function AgentUiBlockRenderer({ block, message }) {
   return /* @__PURE__ */ jsx2(Renderer, { block, message });
 }
 function ToolResult({ message }) {
+  const { tool_display_mode } = useAgent();
   if (message.type !== "tool") {
     return null;
+  }
+  if (tool_display_mode === "summary") {
+    return /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: /* @__PURE__ */ jsxs("div", { className: "da-tool-card da-tool-card--summary", children: [
+      /* @__PURE__ */ jsxs("div", { className: "da-tool-card__row", children: [
+        /* @__PURE__ */ jsx2("div", { className: "da-tool-card__name", children: "Working" }),
+        message.status ? /* @__PURE__ */ jsx2("span", { className: `da-tool-status da-tool-status--${message.status}`, children: message.status }) : null
+      ] }),
+      /* @__PURE__ */ jsx2("div", { className: "da-tool-summary", children: getToolOutputSummary(message) ?? SUMMARY_UNAVAILABLE })
+    ] }) });
   }
   const artifact = "artifact" in message ? message.artifact : void 0;
   const artifactContent = formatUnknownValue(artifact);
@@ -374,18 +433,25 @@ function ToolResult({ message }) {
   ] }) });
 }
 function AgentMessage({ message }) {
-  const { interrupt, ui } = useAgent();
-  const content = extractTextContent(message);
+  const { interrupt, tool_display_mode, ui } = useAgent();
+  const content = message.type === "tool" && tool_display_mode === "summary" ? "" : extractTextContent(message);
   const toolCalls = getToolCalls(message);
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
   return /* @__PURE__ */ jsxs("article", { className: `da-message da-message--${message.type}`, children: [
     /* @__PURE__ */ jsx2("header", { className: "da-message__header", children: /* @__PURE__ */ jsx2("span", { className: "da-message__role", children: message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type === "tool" ? "Tool" : message.type }) }),
     content ? /* @__PURE__ */ jsx2("div", { className: "da-message__body", children: content }) : null,
     message.type === "tool" ? /* @__PURE__ */ jsx2(ToolResult, { message }) : null,
-    toolCalls.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ jsxs("div", { className: "da-tool-card", children: [
-      /* @__PURE__ */ jsx2("div", { className: "da-tool-card__name", children: toolCall.name }),
-      /* @__PURE__ */ jsx2("pre", { className: "da-tool-card__args", children: JSON.stringify(toolCall.args, null, 2) })
-    ] }, toolCall.id)) }) : null,
+    toolCalls.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ jsxs(
+      "div",
+      {
+        className: `da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`,
+        children: [
+          /* @__PURE__ */ jsx2("div", { className: "da-tool-card__name", children: tool_display_mode === "summary" ? "Working" : toolCall.name }),
+          tool_display_mode === "summary" ? /* @__PURE__ */ jsx2("div", { className: "da-tool-summary", children: toolCall.input_summary ?? SUMMARY_UNAVAILABLE }) : /* @__PURE__ */ jsx2("pre", { className: "da-tool-card__args", children: JSON.stringify(toolCall.args, null, 2) })
+        ]
+      },
+      toolCall.id
+    )) }) : null,
     messageUi.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "da-block-list", children: messageUi.map((block, index) => /* @__PURE__ */ jsx2(AgentUiBlockRenderer, { block, message }, `${message.id}-${block.type}-${index}`)) }) : null,
     interrupt && message.type === "ai" ? /* @__PURE__ */ jsx2("div", { className: "da-interrupt-note", children: "Run interrupted. Use the controls below to resume or approve." }) : null
   ] });
@@ -551,7 +617,39 @@ function AgentThreadList() {
 
 // src/agent-widget.tsx
 import { jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
-function AgentWidget({ show_threads = true, show_files = true }) {
+function AgentToolDisplayModeToggle() {
+  const { allow_tool_display_mode_toggle, set_tool_display_mode, tool_display_mode } = useAgent();
+  if (!allow_tool_display_mode_toggle) {
+    return null;
+  }
+  return /* @__PURE__ */ jsxs4("div", { className: "da-segmented-control", role: "group", "aria-label": "Tool display mode", children: [
+    /* @__PURE__ */ jsx5(
+      "button",
+      {
+        type: "button",
+        className: tool_display_mode === "summary" ? "is-active" : "",
+        "aria-pressed": tool_display_mode === "summary",
+        onClick: () => set_tool_display_mode("summary"),
+        children: "Summary"
+      }
+    ),
+    /* @__PURE__ */ jsx5(
+      "button",
+      {
+        type: "button",
+        className: tool_display_mode === "raw" ? "is-active" : "",
+        "aria-pressed": tool_display_mode === "raw",
+        onClick: () => set_tool_display_mode("raw"),
+        children: "Raw"
+      }
+    )
+  ] });
+}
+function AgentWidget({
+  show_threads = true,
+  show_files = true,
+  show_tool_display_mode_toggle = true
+}) {
   const { is_loading, new_thread, refresh_threads, thread_id } = useAgent();
   useEffect2(() => {
     if (!is_loading) {
@@ -565,6 +663,7 @@ function AgentWidget({ show_threads = true, show_files = true }) {
         /* @__PURE__ */ jsx5("h1", { className: "da-shell__title", children: "Agent workspace" })
       ] }),
       /* @__PURE__ */ jsxs4("div", { className: "da-shell__actions", children: [
+        show_tool_display_mode_toggle ? /* @__PURE__ */ jsx5(AgentToolDisplayModeToggle, {}) : null,
         /* @__PURE__ */ jsx5("button", { type: "button", className: "da-button da-button--secondary", onClick: () => void refresh_threads(), children: "Refresh" }),
         /* @__PURE__ */ jsx5("button", { type: "button", className: "da-button", onClick: () => new_thread(), disabled: !thread_id && is_loading, children: "New thread" })
       ] })
@@ -582,6 +681,7 @@ export {
   AgentFilesPanel,
   AgentProvider,
   AgentThreadList,
+  AgentToolDisplayModeToggle,
   AgentWidget,
   useAgent
 };

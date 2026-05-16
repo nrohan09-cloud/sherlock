@@ -55,6 +55,7 @@
 
 .da-shell__actions {
   display: flex;
+  align-items: center;
   gap: 12px;
 }
 
@@ -117,6 +118,34 @@
 .da-button--ghost {
   background: rgba(0, 0, 0, 0.04);
   color: var(--da-text);
+}
+
+.da-segmented-control {
+  display: inline-flex;
+  min-width: 168px;
+  border: 1px solid var(--da-border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.66);
+  padding: 3px;
+}
+
+.da-segmented-control button {
+  flex: 1;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--da-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 7px 10px;
+}
+
+.da-segmented-control button.is-active {
+  background: var(--da-accent);
+  color: var(--da-accent-contrast);
 }
 
 .da-empty {
@@ -260,6 +289,10 @@
   padding: 12px;
 }
 
+.da-tool-card--summary {
+  background: rgba(29, 93, 88, 0.06);
+}
+
 .da-tool-card__name {
   font-size: 13px;
   font-weight: 700;
@@ -299,6 +332,13 @@
 
 .da-tool-artifact {
   margin-top: 10px;
+}
+
+.da-tool-summary {
+  margin-top: 8px;
+  color: var(--da-text);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .da-tool-card__args,
@@ -421,6 +461,10 @@
   .da-interrupt-bar__actions {
     width: 100%;
     justify-content: stretch;
+  }
+
+  .da-segmented-control {
+    width: 100%;
   }
 
   .da-shell__actions .da-button,

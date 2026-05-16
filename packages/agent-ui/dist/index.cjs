@@ -25,6 +25,7 @@ __export(index_exports, {
   AgentFilesPanel: () => AgentFilesPanel,
   AgentProvider: () => AgentProvider,
   AgentThreadList: () => AgentThreadList,
+  AgentToolDisplayModeToggle: () => AgentToolDisplayModeToggle,
   AgentWidget: () => AgentWidget,
   useAgent: () => useAgent
 });
@@ -36,6 +37,7 @@ var import_react = require("@langchain/langgraph-sdk/react");
 var import_react2 = require("react");
 
 // src/utils.ts
+var TOOL_DISPLAY_METADATA_KEY = "tool_display";
 function isUuid(value) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
@@ -86,16 +88,36 @@ function formatUnknownValue(value) {
     return String(value);
   }
 }
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function getToolDisplayMetadata(message) {
+  const messageRecord = message;
+  return asRecord(messageRecord.additional_kwargs?.[TOOL_DISPLAY_METADATA_KEY]);
+}
+function getToolOutputSummary(message) {
+  const metadata = getToolDisplayMetadata(message);
+  const summary = metadata?.output_summary;
+  return typeof summary === "string" && summary.trim() ? summary : null;
+}
+function getToolInputSummary(message, toolCallId) {
+  const metadata = getToolDisplayMetadata(message);
+  const inputSummaries = asRecord(metadata?.input_summaries);
+  const summary = inputSummaries?.[toolCallId];
+  return typeof summary === "string" && summary.trim() ? summary : void 0;
+}
 function getToolCalls(message) {
   const toolCalls = [];
   const aiMessage = message.type === "ai" ? message : null;
   if (Array.isArray(message.additional_kwargs?.tool_calls)) {
     for (const toolCall of message.additional_kwargs.tool_calls) {
       const toolCallRecord = toolCall;
+      const id = toolCallRecord.id ?? createMessageId();
       toolCalls.push({
-        id: toolCallRecord.id ?? createMessageId(),
+        id,
         name: toolCallRecord.function?.name ?? "tool",
-        args: toolCallRecord.function?.arguments ?? {}
+        args: toolCallRecord.function?.arguments ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -104,10 +126,12 @@ function getToolCalls(message) {
       if (!toolCall?.name) {
         continue;
       }
+      const id = toolCall.id ?? createMessageId();
       toolCalls.push({
-        id: toolCall.id ?? createMessageId(),
+        id,
         name: toolCall.name,
-        args: toolCall.args ?? {}
+        args: toolCall.args ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -122,10 +146,12 @@ function getToolCalls(message) {
       if (blockType !== "tool_use") {
         continue;
       }
+      const id = typeof typedBlock.id === "string" ? typedBlock.id : createMessageId();
       toolCalls.push({
-        id: typeof typedBlock.id === "string" ? typedBlock.id : createMessageId(),
+        id,
         name: typeof typedBlock.name === "string" ? typedBlock.name : "tool",
-        args: typedBlock.input ?? {}
+        args: typedBlock.input ?? {},
+        input_summary: getToolInputSummary(message, id)
       });
     }
   }
@@ -156,6 +182,10 @@ function buildThreadListItem(thread) {
 // src/agent-provider.tsx
 var import_jsx_runtime = require("react/jsx-runtime");
 var AgentContext = (0, import_react2.createContext)(null);
+var TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
+function normalizeToolDisplayMode(value) {
+  return value === "raw" ? "raw" : "summary";
+}
 async function mergeHeaders(requestHeaders, baseHeaders, resolvedHeaders) {
   const headers = new Headers(requestHeaders);
   for (const [key, value] of Object.entries(baseHeaders)) {
@@ -197,17 +227,25 @@ function AgentProvider({
   renderers,
   initial_thread_id = null,
   run_context,
-  run_config
+  run_config,
+  tool_display_mode,
+  allow_tool_display_mode_toggle = false
 }) {
   const [threadId, setThreadId] = (0, import_react2.useState)(initial_thread_id);
   const [threads, setThreads] = (0, import_react2.useState)([]);
   const [threadsLoading, setThreadsLoading] = (0, import_react2.useState)(false);
   const [threadsError, setThreadsError] = (0, import_react2.useState)(null);
+  const [selectedToolDisplayMode, setSelectedToolDisplayMode] = (0, import_react2.useState)(
+    () => normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode)
+  );
   const requestContextRef = (0, import_react2.useRef)({
     assistant_id,
     deployment_url,
     thread_id: initial_thread_id
   });
+  (0, import_react2.useEffect)(() => {
+    setSelectedToolDisplayMode(normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode));
+  }, [run_context, tool_display_mode]);
   (0, import_react2.useEffect)(() => {
     requestContextRef.current = {
       assistant_id,
@@ -215,10 +253,17 @@ function AgentProvider({
       thread_id: threadId
     };
   }, [assistant_id, deployment_url, threadId]);
+  const clientHeaders = (0, import_react2.useMemo)(
+    () => ({
+      ...headers ?? {},
+      [TOOL_DISPLAY_MODE_HEADER]: selectedToolDisplayMode
+    }),
+    [headers, selectedToolDisplayMode]
+  );
   const client = (0, import_react2.useMemo)(() => {
     return new import_langgraph_sdk.Client({
       apiUrl: deployment_url,
-      defaultHeaders: headers,
+      defaultHeaders: clientHeaders,
       onRequest: async (_url, init) => {
         if (!resolve_headers) {
           return init;
@@ -230,11 +275,11 @@ function AgentProvider({
         });
         return {
           ...init,
-          headers: await mergeHeaders(init.headers, headers ?? {}, nextHeaders)
+          headers: await mergeHeaders(init.headers, clientHeaders, nextHeaders)
         };
       }
     });
-  }, [deployment_url, headers, resolve_headers]);
+  }, [clientHeaders, deployment_url, resolve_headers]);
   const refreshThreads = (0, import_react2.useCallback)(async () => {
     setThreadsLoading(true);
     setThreadsError(null);
@@ -258,10 +303,11 @@ function AgentProvider({
   }, [refreshThreads]);
   const runContext = (0, import_react2.useMemo)(() => {
     const nextContext = {
-      ...run_context ?? {}
+      ...run_context ?? {},
+      tool_display_mode: selectedToolDisplayMode
     };
     return Object.keys(nextContext).length > 0 ? nextContext : void 0;
-  }, [run_context]);
+  }, [run_context, selectedToolDisplayMode]);
   const submitRuntimeOptions = (0, import_react2.useMemo)(
     () => buildSubmitRuntimeOptions(run_config, runContext),
     [runContext, run_config]
@@ -346,7 +392,10 @@ function AgentProvider({
     refresh_threads: refreshThreads,
     renderers: renderers ?? {},
     run_context,
-    run_config
+    run_config,
+    tool_display_mode: selectedToolDisplayMode,
+    set_tool_display_mode: (mode) => setSelectedToolDisplayMode(normalizeToolDisplayMode(mode)),
+    allow_tool_display_mode_toggle
   };
   return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AgentContext.Provider, { value: contextValue, children });
 }
@@ -364,6 +413,7 @@ var import_react5 = require("react");
 // src/agent-chat-panel.tsx
 var import_react3 = require("react");
 var import_jsx_runtime2 = require("react/jsx-runtime");
+var SUMMARY_UNAVAILABLE = "Checking the information needed to continue.";
 function DefaultBlockRenderer({ block }) {
   if (block.type === "text" || block.type === "markdown") {
     return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-block da-block--text", children: String(block.text ?? "") });
@@ -376,8 +426,18 @@ function AgentUiBlockRenderer({ block, message }) {
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(Renderer, { block, message });
 }
 function ToolResult({ message }) {
+  const { tool_display_mode } = useAgent();
   if (message.type !== "tool") {
     return null;
+  }
+  if (tool_display_mode === "summary") {
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-list", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card da-tool-card--summary", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card__row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-card__name", children: "Working" }),
+        message.status ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: `da-tool-status da-tool-status--${message.status}`, children: message.status }) : null
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-summary", children: getToolOutputSummary(message) ?? SUMMARY_UNAVAILABLE })
+    ] }) });
   }
   const artifact = "artifact" in message ? message.artifact : void 0;
   const artifactContent = formatUnknownValue(artifact);
@@ -397,18 +457,25 @@ function ToolResult({ message }) {
   ] }) });
 }
 function AgentMessage({ message }) {
-  const { interrupt, ui } = useAgent();
-  const content = extractTextContent(message);
+  const { interrupt, tool_display_mode, ui } = useAgent();
+  const content = message.type === "tool" && tool_display_mode === "summary" ? "" : extractTextContent(message);
   const toolCalls = getToolCalls(message);
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
   return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("article", { className: `da-message da-message--${message.type}`, children: [
     /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("header", { className: "da-message__header", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "da-message__role", children: message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type === "tool" ? "Tool" : message.type }) }),
     content ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-message__body", children: content }) : null,
     message.type === "tool" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(ToolResult, { message }) : null,
-    toolCalls.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "da-tool-card", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-card__name", children: toolCall.name }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("pre", { className: "da-tool-card__args", children: JSON.stringify(toolCall.args, null, 2) })
-    ] }, toolCall.id)) }) : null,
+    toolCalls.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+      "div",
+      {
+        className: `da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-card__name", children: tool_display_mode === "summary" ? "Working" : toolCall.name }),
+          tool_display_mode === "summary" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-tool-summary", children: toolCall.input_summary ?? SUMMARY_UNAVAILABLE }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("pre", { className: "da-tool-card__args", children: JSON.stringify(toolCall.args, null, 2) })
+        ]
+      },
+      toolCall.id
+    )) }) : null,
     messageUi.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-block-list", children: messageUi.map((block, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(AgentUiBlockRenderer, { block, message }, `${message.id}-${block.type}-${index}`)) }) : null,
     interrupt && message.type === "ai" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "da-interrupt-note", children: "Run interrupted. Use the controls below to resume or approve." }) : null
   ] });
@@ -574,7 +641,39 @@ function AgentThreadList() {
 
 // src/agent-widget.tsx
 var import_jsx_runtime5 = require("react/jsx-runtime");
-function AgentWidget({ show_threads = true, show_files = true }) {
+function AgentToolDisplayModeToggle() {
+  const { allow_tool_display_mode_toggle, set_tool_display_mode, tool_display_mode } = useAgent();
+  if (!allow_tool_display_mode_toggle) {
+    return null;
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "da-segmented-control", role: "group", "aria-label": "Tool display mode", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+      "button",
+      {
+        type: "button",
+        className: tool_display_mode === "summary" ? "is-active" : "",
+        "aria-pressed": tool_display_mode === "summary",
+        onClick: () => set_tool_display_mode("summary"),
+        children: "Summary"
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+      "button",
+      {
+        type: "button",
+        className: tool_display_mode === "raw" ? "is-active" : "",
+        "aria-pressed": tool_display_mode === "raw",
+        onClick: () => set_tool_display_mode("raw"),
+        children: "Raw"
+      }
+    )
+  ] });
+}
+function AgentWidget({
+  show_threads = true,
+  show_files = true,
+  show_tool_display_mode_toggle = true
+}) {
   const { is_loading, new_thread, refresh_threads, thread_id } = useAgent();
   (0, import_react5.useEffect)(() => {
     if (!is_loading) {
@@ -588,6 +687,7 @@ function AgentWidget({ show_threads = true, show_files = true }) {
         /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h1", { className: "da-shell__title", children: "Agent workspace" })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "da-shell__actions", children: [
+        show_tool_display_mode_toggle ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(AgentToolDisplayModeToggle, {}) : null,
         /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", className: "da-button da-button--secondary", onClick: () => void refresh_threads(), children: "Refresh" }),
         /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", className: "da-button", onClick: () => new_thread(), disabled: !thread_id && is_loading, children: "New thread" })
       ] })
@@ -606,6 +706,7 @@ function AgentWidget({ show_threads = true, show_files = true }) {
   AgentFilesPanel,
   AgentProvider,
   AgentThreadList,
+  AgentToolDisplayModeToggle,
   AgentWidget,
   useAgent
 });

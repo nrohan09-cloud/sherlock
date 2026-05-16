@@ -3,6 +3,8 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import type { AgentThreadListItem } from "./types";
 
+const TOOL_DISPLAY_METADATA_KEY = "tool_display";
+
 export function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 }
@@ -73,12 +75,39 @@ export function formatUnknownValue(value: unknown): string {
   }
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function getToolDisplayMetadata(message: Message): Record<string, unknown> | null {
+  const messageRecord = message as Message & {
+    additional_kwargs?: Record<string, unknown>;
+  };
+  return asRecord(messageRecord.additional_kwargs?.[TOOL_DISPLAY_METADATA_KEY]);
+}
+
+export function getToolOutputSummary(message: Message): string | null {
+  const metadata = getToolDisplayMetadata(message);
+  const summary = metadata?.output_summary;
+  return typeof summary === "string" && summary.trim() ? summary : null;
+}
+
+function getToolInputSummary(message: Message, toolCallId: string): string | undefined {
+  const metadata = getToolDisplayMetadata(message);
+  const inputSummaries = asRecord(metadata?.input_summaries);
+  const summary = inputSummaries?.[toolCallId];
+  return typeof summary === "string" && summary.trim() ? summary : undefined;
+}
+
 export function getToolCalls(message: Message): Array<{
   id: string;
   name: string;
   args: unknown;
+  input_summary?: string;
 }> {
-  const toolCalls: Array<{ id: string; name: string; args: unknown }> = [];
+  const toolCalls: Array<{ id: string; name: string; args: unknown; input_summary?: string }> = [];
   const aiMessage = message.type === "ai" ? message : null;
 
   if (Array.isArray(message.additional_kwargs?.tool_calls)) {
@@ -87,10 +116,12 @@ export function getToolCalls(message: Message): Array<{
         id?: string;
         function?: { name?: string; arguments?: unknown };
       };
+      const id = toolCallRecord.id ?? createMessageId();
       toolCalls.push({
-        id: toolCallRecord.id ?? createMessageId(),
+        id,
         name: toolCallRecord.function?.name ?? "tool",
         args: toolCallRecord.function?.arguments ?? {},
+        input_summary: getToolInputSummary(message, id),
       });
     }
   }
@@ -100,10 +131,12 @@ export function getToolCalls(message: Message): Array<{
       if (!toolCall?.name) {
         continue;
       }
+      const id = toolCall.id ?? createMessageId();
       toolCalls.push({
-        id: toolCall.id ?? createMessageId(),
+        id,
         name: toolCall.name,
         args: toolCall.args ?? {},
+        input_summary: getToolInputSummary(message, id),
       });
     }
   }
@@ -121,10 +154,12 @@ export function getToolCalls(message: Message): Array<{
         continue;
       }
 
+      const id = typeof typedBlock.id === "string" ? typedBlock.id : createMessageId();
       toolCalls.push({
-        id: typeof typedBlock.id === "string" ? typedBlock.id : createMessageId(),
+        id,
         name: typeof typedBlock.name === "string" ? typedBlock.name : "tool",
         args: typedBlock.input ?? {},
+        input_summary: getToolInputSummary(message, id),
       });
     }
   }

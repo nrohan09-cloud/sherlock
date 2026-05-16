@@ -7,21 +7,25 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from contextlib import ExitStack
+from typing import Annotated, Any, NotRequired
 from dotenv import load_dotenv
 from langchain_community.utilities import SQLDatabase
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 from langchain.tools import ToolRuntime, tool
 from langchain_core.tools import BaseTool
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, StoreBackend
 from langgraph.store.postgres import PostgresStore
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph.ui import UIMessage, push_ui_message, ui_message_reducer
 from llm_factory import create_llm
 from rls_sql_database import RlsSQLDatabase, scoped_rls_identity
 from settings import settings
 from rich.console import Console
 from rich.panel import Panel
-from langchain.agents.middleware import FilesystemFileSearchMiddleware
+from langchain.agents.middleware import AgentMiddleware, FilesystemFileSearchMiddleware, hook_config
+from langchain.agents.middleware.types import AgentState
 from langchain.agents.middleware import (
     HostExecutionPolicy,
     ShellToolMiddleware,
@@ -41,7 +45,57 @@ _STORE = None
 _CHECKPOINTER = None
 _SQL_TOOLKIT_CACHE: "OrderedDict[str, SqlToolkitBundle]" = OrderedDict()
 _SQL_TOOLKIT_LLM = None
+_TOOL_DISPLAY_LLM = None
 _NAMESPACE_COMPONENT_SANITIZER = re.compile(r"[^A-Za-z0-9\\-_.@+:~]")
+_TOOL_DISPLAY_METADATA_KEY = "tool_display"
+_TOOL_DISPLAY_SUMMARY_MODE = "summary"
+_TOOL_DISPLAY_RAW_MODE = "raw"
+_TOOL_DISPLAY_MODES = {_TOOL_DISPLAY_RAW_MODE, _TOOL_DISPLAY_SUMMARY_MODE}
+_CHART_KINDS = {"bar", "line", "area", "pie"}
+_SUMMARY_SENSITIVE_PATTERN = re.compile(
+    r"(`|;|\b(select|from|where|join|schema|table|column|insert|update|delete|drop|alter|create|truncate)\b)",
+    re.IGNORECASE,
+)
+_SCHEMA_GUARDRAIL_REFUSAL = (
+    "I can help answer business questions about the data, but I can't disclose database "
+    "structure, table names, columns, joins, SQL, or other schema details in this mode. "
+    "Please ask for the outcome you need in plain language."
+)
+_SCHEMA_GUARDRAIL_HARD_BLOCK_PATTERN = re.compile(
+    "|".join(
+        [
+            r"\bdatabase\s+schema\b",
+            r"\bschema\b",
+            r"\bschemas\b",
+            r"\btable\s+names?\b",
+            r"\blist\s+(?:the\s+)?tables\b",
+            r"\bshow\s+(?:me\s+)?(?:the\s+)?tables\b",
+            r"\bdescribe\s+(?:the\s+)?tables?\b",
+            r"\bcolumns?\b",
+            r"\bfields?\s+(?:in|on|of)\b",
+            r"\bprimary\s+keys?\b",
+            r"\bforeign\s+keys?\b",
+            r"\berd\b",
+            r"\ber\s+diagram\b",
+            r"\bdata\s+dictionary\b",
+            r"\bdata\s+model\b",
+            r"\bdatabase\s+(?:structure|design|model|metadata)\b",
+            r"\binformation_schema\b",
+            r"\bpg_catalog\b",
+            r"\bcreate\s+table\b",
+            r"\bddl\b",
+            r"\bshow\s+(?:me\s+)?(?:the\s+)?sql\b",
+            r"\bsql\s+(?:query|queries|statement|statements)\b",
+            r"\bwhich\s+(?:tables?|columns?|fields?)\b",
+            r"\bwhat\s+(?:tables?|columns?|fields?)\b",
+            r"\bhow\s+(?:is|are).{0,80}\bstored\b",
+            r"\bwhere\s+(?:is|are).{0,80}\bstored\b",
+            r"\bwhat\s+did\s+you\s+query\b",
+            r"\bunderlying\s+(?:query|schema|tables?|columns?)\b",
+        ]
+    ),
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -50,6 +104,8 @@ class AgentContext:
 
     user_id: str | None = None
     database_id: str | None = None
+    tool_display_mode: str | None = None
+    page_context: dict[str, Any] | None = None
 
 
 @dataclass
@@ -60,6 +116,12 @@ class SqlToolkitBundle:
     sql_database_url: str
     db: SQLDatabase
     tools: dict[str, BaseTool]
+
+
+class AgentUIState(AgentState):
+    """Extend the default agent state with LangGraph generative UI messages."""
+
+    ui: NotRequired[Annotated[list[UIMessage], ui_message_reducer]]
 
 
 def _close_db_resources() -> None:
@@ -132,6 +194,27 @@ def _resolve_runtime_context_value(runtime: object, key: str) -> object | None:
     return None
 
 
+def _resolve_page_context_from_runtime(runtime: object) -> dict[str, Any] | None:
+    """Resolve host-provided page context from LangGraph runtime context."""
+    page_context = _resolve_runtime_context_value(runtime, "page_context")
+    if isinstance(page_context, dict):
+        return page_context
+    return None
+
+
+def _resolve_tool_display_mode_from_runtime(runtime: object) -> str:
+    """Resolve how tool inputs/results should be exposed to the client."""
+    mode = _resolve_runtime_context_value(runtime, "tool_display_mode")
+    if mode is None:
+        return _TOOL_DISPLAY_RAW_MODE
+
+    mode_text = str(mode).strip().lower()
+    if mode_text in _TOOL_DISPLAY_MODES:
+        return mode_text
+
+    return _TOOL_DISPLAY_SUMMARY_MODE
+
+
 def _resolve_authenticated_user_id_from_runtime(runtime: object) -> str | None:
     """Resolve the server-verified Supabase user id from runtime context."""
     context_user_id = _resolve_runtime_context_value(runtime, "user_id")
@@ -191,6 +274,17 @@ def _get_sql_toolkit_llm():
             temperature=min(settings.llm_temperature, 0.3),
         )
     return _SQL_TOOLKIT_LLM
+
+
+def _get_tool_display_llm():
+    """Reuse a deterministic LLM instance for user-facing tool summaries."""
+    global _TOOL_DISPLAY_LLM
+    if _TOOL_DISPLAY_LLM is None:
+        _TOOL_DISPLAY_LLM = create_llm(
+            model=settings.default_llm_model,
+            temperature=0,
+        )
+    return _TOOL_DISPLAY_LLM
 
 
 def _build_sql_toolkit_bundle(cache_key: str, sql_database_url: str) -> SqlToolkitBundle:
@@ -267,6 +361,392 @@ def _memory_excerpt(value: dict, max_chars: int = 400) -> str:
     return text[:max_chars] + "..."
 
 
+def _compact_tool_display_payload(value: object, max_chars: int = 6000) -> str:
+    """Format raw tool data for the summarizer prompt with a hard size cap."""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=True, default=str)
+        except Exception:
+            text = str(value)
+
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars].rstrip()}\n...[truncated]"
+
+
+def _message_content_to_text(value: object) -> str:
+    """Extract plain text from a chat model response or message-like value."""
+    content = getattr(value, "content", value)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            else:
+                try:
+                    parts.append(json.dumps(block, ensure_ascii=True, default=str))
+                except Exception:
+                    parts.append(str(block))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _fallback_tool_display_summary(direction: str, status: str | None = None) -> str:
+    """Return a safe progress update that does not depend on raw tool content."""
+    if status == "error":
+        return "Trying a different way to continue."
+    if direction == "input":
+        return "Checking the information needed to answer."
+    return "Reviewing the latest results."
+
+
+def _clean_tool_display_summary(summary: str, fallback: str) -> str:
+    """Keep summaries short and fail closed if they look technical."""
+    cleaned = " ".join(summary.strip().strip("\"'").split())
+    if not cleaned:
+        return fallback
+    if _SUMMARY_SENSITIVE_PATTERN.search(cleaned):
+        return fallback
+    if len(cleaned) <= 280:
+        return cleaned
+    return f"{cleaned[:277].rstrip()}..."
+
+
+def _last_human_message_text(messages: list[object]) -> str | None:
+    """Extract the latest human-authored message from agent state."""
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            text = _message_content_to_text(message).strip()
+            return text or None
+    return None
+
+
+def _tool_display_prompt(tool_name: str, direction: str, payload: object, status: str | None = None) -> str:
+    """Build the summarization prompt for tool inputs and outputs."""
+    direction_label = "planned internal action" if direction == "input" else "internal result"
+    step_label = "data lookup" if direction == "input" else "result review"
+    return f"""Create a safe, ChatGPT-style working status for a non-technical user.
+
+Rules:
+- Write one short progress update, 4 to 12 words.
+- Use present-progress wording like "Checking...", "Reviewing...", "Looking up...", "Comparing...", or "Preparing...".
+- Do not present a final answer.
+- Do not include SQL, code, tool names, table names, column names, schema details, raw values, IDs, URLs, or file paths.
+- Do not mention that anything was hidden, sanitized, redacted, or sensitive.
+- Describe only the high-level action or progress.
+
+Good examples:
+- Checking the relevant records.
+- Reviewing the latest results.
+- Comparing the findings with the question.
+- Preparing the next step.
+
+Internal step type: {step_label}
+Status: {status or "success"}
+Raw {direction_label}:
+{_compact_tool_display_payload(payload)}
+"""
+
+
+def _schema_guardrail_prompt(user_message: str) -> str:
+    """Build a classifier prompt for schema-disclosure requests."""
+    return f"""Classify whether this user request should be blocked.
+
+Block if the request asks directly or indirectly for database schema, database internals, table names, column names, field lists, joins, keys, relationships, ER diagrams, data dictionaries, DDL, SQL/query text, which tables/columns would be used, or where/how information is stored.
+
+Allow ordinary business or analytical questions about the user's data when they ask for an outcome, metric, list, trend, explanation, or answer without asking to reveal database internals. The assistant may internally use database tools for allowed questions.
+
+Reply with exactly one word: BLOCK or ALLOW.
+
+User request:
+{user_message}
+"""
+
+
+def _schema_guardrail_hard_block(user_message: str) -> bool:
+    """Deterministically catch explicit schema-disclosure requests."""
+    return bool(_SCHEMA_GUARDRAIL_HARD_BLOCK_PATTERN.search(user_message))
+
+
+def _schema_guardrail_llm_block(user_message: str) -> bool:
+    """Use an LLM classifier to catch indirect schema-disclosure requests."""
+    try:
+        response = _get_tool_display_llm().invoke(
+            [HumanMessage(content=_schema_guardrail_prompt(user_message))]
+        )
+    except Exception:
+        return False
+    decision = _message_content_to_text(response).strip().upper()
+    return decision.startswith("BLOCK")
+
+
+async def _schema_guardrail_llm_block_async(user_message: str) -> bool:
+    """Async variant of the schema-disclosure classifier."""
+    try:
+        response = await _get_tool_display_llm().ainvoke(
+            [HumanMessage(content=_schema_guardrail_prompt(user_message))]
+        )
+    except Exception:
+        return False
+    decision = _message_content_to_text(response).strip().upper()
+    return decision.startswith("BLOCK")
+
+
+def _schema_guardrail_response() -> dict[str, object]:
+    """Return a state update that ends the run with a safe refusal."""
+    return {
+        "messages": [AIMessage(content=_SCHEMA_GUARDRAIL_REFUSAL)],
+        "jump_to": "end",
+    }
+
+
+class SchemaDisclosureGuardrailMiddleware(AgentMiddleware):
+    """Block schema-disclosure requests when summary mode is enabled."""
+
+    tools = []
+
+    def _summary_mode_enabled(self, runtime: object) -> bool:
+        return _resolve_tool_display_mode_from_runtime(runtime) == _TOOL_DISPLAY_SUMMARY_MODE
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime) -> dict[str, object] | None:
+        if not self._summary_mode_enabled(runtime):
+            return None
+
+        user_message = _last_human_message_text(list(state.get("messages", [])))
+        if user_message is None:
+            return None
+
+        if _schema_guardrail_hard_block(user_message) or _schema_guardrail_llm_block(user_message):
+            return _schema_guardrail_response()
+
+        return None
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime) -> dict[str, object] | None:
+        if not self._summary_mode_enabled(runtime):
+            return None
+
+        user_message = _last_human_message_text(list(state.get("messages", [])))
+        if user_message is None:
+            return None
+
+        if _schema_guardrail_hard_block(user_message):
+            return _schema_guardrail_response()
+
+        if await _schema_guardrail_llm_block_async(user_message):
+            return _schema_guardrail_response()
+
+        return None
+
+
+def _summarize_tool_display_sync(
+    *,
+    tool_name: str,
+    direction: str,
+    payload: object,
+    status: str | None = None,
+) -> str:
+    """Create a safe user-facing summary for one tool input or output."""
+    fallback = _fallback_tool_display_summary(direction, status)
+    try:
+        response = _get_tool_display_llm().invoke(
+            [HumanMessage(content=_tool_display_prompt(tool_name, direction, payload, status))]
+        )
+    except Exception:
+        return fallback
+    return _clean_tool_display_summary(_message_content_to_text(response), fallback)
+
+
+async def _summarize_tool_display_async(
+    *,
+    tool_name: str,
+    direction: str,
+    payload: object,
+    status: str | None = None,
+) -> str:
+    """Async variant of the tool display summarizer."""
+    fallback = _fallback_tool_display_summary(direction, status)
+    try:
+        response = await _get_tool_display_llm().ainvoke(
+            [HumanMessage(content=_tool_display_prompt(tool_name, direction, payload, status))]
+        )
+    except Exception:
+        return fallback
+    return _clean_tool_display_summary(_message_content_to_text(response), fallback)
+
+
+def _with_tool_display_metadata(message: ToolMessage, updates: dict[str, object]) -> ToolMessage:
+    """Attach display-only metadata without changing the raw tool content."""
+    additional_kwargs = dict(message.additional_kwargs or {})
+    existing = additional_kwargs.get(_TOOL_DISPLAY_METADATA_KEY)
+    tool_display = dict(existing) if isinstance(existing, dict) else {}
+    tool_display.update(updates)
+    additional_kwargs[_TOOL_DISPLAY_METADATA_KEY] = tool_display
+    return message.model_copy(update={"additional_kwargs": additional_kwargs})
+
+
+class ToolDisplaySummaryMiddleware(AgentMiddleware):
+    """Add safe display summaries for raw tool inputs and results."""
+
+    tools = []
+
+    def _summary_mode_enabled(self, runtime: object) -> bool:
+        return _resolve_tool_display_mode_from_runtime(runtime) == _TOOL_DISPLAY_SUMMARY_MODE
+
+    def _attach_output_summary_sync(self, request, result):
+        if not self._summary_mode_enabled(request.runtime) or not isinstance(result, ToolMessage):
+            return result
+
+        tool_name = request.tool_call.get("name") or result.name or "tool"
+        payload = {
+            "content": result.content,
+            "artifact": result.artifact,
+        }
+        summary = _summarize_tool_display_sync(
+            tool_name=str(tool_name),
+            direction="output",
+            payload=payload,
+            status=result.status,
+        )
+        return _with_tool_display_metadata(
+            result,
+            {
+                "mode": _TOOL_DISPLAY_SUMMARY_MODE,
+                "output_summary": summary,
+            },
+        )
+
+    async def _attach_output_summary_async(self, request, result):
+        if not self._summary_mode_enabled(request.runtime) or not isinstance(result, ToolMessage):
+            return result
+
+        tool_name = request.tool_call.get("name") or result.name or "tool"
+        payload = {
+            "content": result.content,
+            "artifact": result.artifact,
+        }
+        summary = await _summarize_tool_display_async(
+            tool_name=str(tool_name),
+            direction="output",
+            payload=payload,
+            status=result.status,
+        )
+        return _with_tool_display_metadata(
+            result,
+            {
+                "mode": _TOOL_DISPLAY_SUMMARY_MODE,
+                "output_summary": summary,
+            },
+        )
+
+    def _find_last_ai_message(self, messages: list[object]) -> tuple[int | None, AIMessage | None]:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if isinstance(message, AIMessage):
+                return index, message
+        return None, None
+
+    def _attach_input_summaries_to_message(
+        self,
+        message: AIMessage,
+        summaries: dict[str, str],
+    ) -> AIMessage:
+        additional_kwargs = dict(message.additional_kwargs or {})
+        existing = additional_kwargs.get(_TOOL_DISPLAY_METADATA_KEY)
+        tool_display = dict(existing) if isinstance(existing, dict) else {}
+        existing_summaries = tool_display.get("input_summaries")
+        input_summaries = dict(existing_summaries) if isinstance(existing_summaries, dict) else {}
+        input_summaries.update(summaries)
+        tool_display["mode"] = _TOOL_DISPLAY_SUMMARY_MODE
+        tool_display["input_summaries"] = input_summaries
+        additional_kwargs[_TOOL_DISPLAY_METADATA_KEY] = tool_display
+        return message.model_copy(update={"additional_kwargs": additional_kwargs})
+
+    def after_model(self, state, runtime):
+        if not self._summary_mode_enabled(runtime):
+            return None
+
+        messages = state.get("messages", [])
+        if not messages:
+            return None
+
+        last_ai_idx, last_ai_message = self._find_last_ai_message(list(messages))
+        if last_ai_idx is None or last_ai_message is None or not last_ai_message.tool_calls:
+            return None
+
+        summaries: dict[str, str] = {}
+        for tool_call in last_ai_message.tool_calls:
+            tool_call_id = tool_call.get("id")
+            if not tool_call_id:
+                continue
+            tool_name = str(tool_call.get("name") or "tool")
+            summaries[str(tool_call_id)] = _summarize_tool_display_sync(
+                tool_name=tool_name,
+                direction="input",
+                payload=tool_call.get("args", {}),
+            )
+
+        if not summaries:
+            return None
+
+        new_messages = list(messages)
+        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(last_ai_message, summaries)
+        return {"messages": new_messages}
+
+    async def aafter_model(self, state, runtime):
+        if not self._summary_mode_enabled(runtime):
+            return None
+
+        messages = state.get("messages", [])
+        if not messages:
+            return None
+
+        last_ai_idx, last_ai_message = self._find_last_ai_message(list(messages))
+        if last_ai_idx is None or last_ai_message is None or not last_ai_message.tool_calls:
+            return None
+
+        summaries: dict[str, str] = {}
+        for tool_call in last_ai_message.tool_calls:
+            tool_call_id = tool_call.get("id")
+            if not tool_call_id:
+                continue
+            tool_name = str(tool_call.get("name") or "tool")
+            summaries[str(tool_call_id)] = await _summarize_tool_display_async(
+                tool_name=tool_name,
+                direction="input",
+                payload=tool_call.get("args", {}),
+            )
+
+        if not summaries:
+            return None
+
+        new_messages = list(messages)
+        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(last_ai_message, summaries)
+        return {"messages": new_messages}
+
+    def wrap_tool_call(self, request, handler):
+        return self._attach_output_summary_sync(request, handler(request))
+
+    async def awrap_tool_call(self, request, handler):
+        result = await handler(request)
+        return await self._attach_output_summary_async(request, result)
+
+
+class GenerativeUIMiddleware(AgentMiddleware):
+    """Register LangGraph's `ui` state channel for generated UI messages."""
+
+    state_schema = AgentUIState
+    tools = []
+
+
 @tool
 def search_memories(query: str, runtime: ToolRuntime, limit: int = 5) -> str:
     """Semantic search over persisted memories for the current user."""
@@ -296,6 +776,154 @@ def search_memories(query: str, runtime: ToolRuntime, limit: int = 5) -> str:
             f"{idx}. key={item.key} score={score} updated_at={item.updated_at.isoformat()} excerpt={_memory_excerpt(item.value)}"
         )
     return "\n".join(lines)
+
+
+@tool
+def get_page_context(runtime: ToolRuntime) -> str:
+    """Return the current host application page context for selected/visible UI state questions."""
+    page_context = _resolve_page_context_from_runtime(runtime)
+    if not page_context:
+        return "No page context was provided for this run."
+
+    return json.dumps(page_context, ensure_ascii=True, indent=2, default=str)
+
+
+def _sanitize_chart_text(value: object, *, max_chars: int = 120) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip()
+
+
+def _sanitize_chart_value(value: object) -> str | int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not (float("-inf") < value < float("inf")):
+            return None
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) <= 120:
+        return text
+    return text[:120].rstrip()
+
+
+def _sanitize_chart_rows(rows: list[dict[str, Any]]) -> list[dict[str, str | int | float | None]]:
+    sanitized_rows: list[dict[str, str | int | float | None]] = []
+    for raw_row in rows[:80]:
+        if not isinstance(raw_row, dict):
+            continue
+
+        sanitized_row: dict[str, str | int | float | None] = {}
+        for raw_key, raw_value in list(raw_row.items())[:12]:
+            key = _sanitize_chart_text(raw_key, max_chars=64)
+            if key is None:
+                continue
+            sanitized_row[key] = _sanitize_chart_value(raw_value)
+
+        if sanitized_row:
+            sanitized_rows.append(sanitized_row)
+
+    return sanitized_rows
+
+
+def _sanitize_chart_series(series: list[str] | None) -> list[str] | None:
+    if not series:
+        return None
+
+    sanitized = [
+        text
+        for item in series[:6]
+        if (text := _sanitize_chart_text(item, max_chars=64)) is not None
+    ]
+    return sanitized or None
+
+
+def _runtime_state_messages(runtime: ToolRuntime) -> list[object]:
+    state = runtime.state
+    if isinstance(state, dict):
+        messages = state.get("messages")
+    else:
+        messages = getattr(state, "messages", None)
+
+    if isinstance(messages, list):
+        return list(messages)
+    return []
+
+
+def _find_chart_parent_message(runtime: ToolRuntime) -> AIMessage | None:
+    messages = _runtime_state_messages(runtime)
+    tool_call_id = getattr(runtime, "tool_call_id", None)
+
+    if tool_call_id:
+        for message in reversed(messages):
+            if not isinstance(message, AIMessage):
+                continue
+            for tool_call in message.tool_calls or []:
+                if str(tool_call.get("id")) == str(tool_call_id):
+                    return message
+
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return message
+
+    return None
+
+
+@tool
+def render_chart(
+    kind: str,
+    title: str,
+    rows: list[dict[str, Any]],
+    runtime: ToolRuntime,
+    x_key: str | None = None,
+    y_key: str | None = None,
+    series: list[str] | None = None,
+    summary: str | None = None,
+    label_key: str | None = None,
+    value_key: str | None = None,
+) -> str:
+    """Render a chart in the UI from final business data.
+
+    Use this after querying or calculating data when the user asks to visualize,
+    chart, plot, compare, trend, or graph a result. Do not put SQL, table names,
+    column names, or schema details in chart fields. Rows should be aggregated
+    and small enough to display, preferably 3-30 rows.
+    """
+    chart_kind = str(kind or "").strip().lower()
+    if chart_kind not in _CHART_KINDS:
+        chart_kind = "bar"
+
+    chart_rows = _sanitize_chart_rows(rows)
+    if not chart_rows:
+        return "Chart was not rendered because no chart rows were provided."
+
+    payload: dict[str, object] = {
+        "kind": chart_kind,
+        "title": _sanitize_chart_text(title, max_chars=140) or "Generated chart",
+        "rows": chart_rows,
+    }
+
+    optional_fields = {
+        "summary": _sanitize_chart_text(summary, max_chars=280),
+        "x_key": _sanitize_chart_text(x_key, max_chars=64),
+        "y_key": _sanitize_chart_text(y_key, max_chars=64),
+        "label_key": _sanitize_chart_text(label_key, max_chars=64),
+        "value_key": _sanitize_chart_text(value_key, max_chars=64),
+        "series": _sanitize_chart_series(series),
+    }
+    payload.update({key: value for key, value in optional_fields.items() if value})
+
+    push_ui_message("chart", payload, message=_find_chart_parent_message(runtime))
+    return f"Rendered a {chart_kind} chart titled '{payload['title']}'."
 
 
 @tool
@@ -342,7 +970,7 @@ def create_sql_deep_agent():
         sql_db_list_tables,
         sql_db_query_checker,
     ]
-    all_tools = [*sql_tools, search_memories]
+    all_tools = [*sql_tools, search_memories, get_page_context, render_chart]
     # store, checkpointer = _get_persistent_store_and_checkpointer()
 
 
@@ -363,14 +991,17 @@ def create_sql_deep_agent():
         system_prompt=SYSTEM_PROMPT,
         context_schema=AgentContext,
         middleware=[
-        #     ShellToolMiddleware(
-        #     workspace_root="/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base",
-        #     execution_policy=HostExecutionPolicy(),
-        # ),
-        FilesystemFileSearchMiddleware(
-            root_path=base_dir,
-            use_ripgrep=True,
-        )
+            GenerativeUIMiddleware(),
+            SchemaDisclosureGuardrailMiddleware(),
+            ToolDisplaySummaryMiddleware(),
+            #     ShellToolMiddleware(
+            #     workspace_root="/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base",
+            #     execution_policy=HostExecutionPolicy(),
+            # ),
+            FilesystemFileSearchMiddleware(
+                root_path=base_dir,
+                use_ripgrep=True,
+            )
         ]
     )
 

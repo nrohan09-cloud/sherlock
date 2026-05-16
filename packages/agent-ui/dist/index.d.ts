@@ -4,6 +4,7 @@ import { ComponentType, ReactNode } from 'react';
 
 type AgentHeaders = Record<string, string>;
 type AgentRunContext = Record<string, unknown>;
+type ToolDisplayMode = "raw" | "summary";
 type ResolveAgentHeaders = (input: {
     deployment_url: string;
     assistant_id: string;
@@ -49,6 +50,8 @@ interface AgentProviderProps {
     initial_thread_id?: string | null;
     run_context?: AgentRunContext;
     run_config?: Config;
+    tool_display_mode?: ToolDisplayMode;
+    allow_tool_display_mode_toggle?: boolean;
 }
 interface AgentContextValue {
     client: Client<AgentThreadState>;
@@ -76,16 +79,21 @@ interface AgentContextValue {
     renderers: AgentRendererRegistry;
     run_context?: AgentRunContext;
     run_config?: Config;
+    tool_display_mode: ToolDisplayMode;
+    set_tool_display_mode: (mode: ToolDisplayMode) => void;
+    allow_tool_display_mode_toggle: boolean;
 }
 
-declare function AgentProvider({ children, deployment_url, assistant_id, headers, resolve_headers, renderers, initial_thread_id, run_context, run_config, }: AgentProviderProps): react_jsx_runtime.JSX.Element;
+declare function AgentProvider({ children, deployment_url, assistant_id, headers, resolve_headers, renderers, initial_thread_id, run_context, run_config, tool_display_mode, allow_tool_display_mode_toggle, }: AgentProviderProps): react_jsx_runtime.JSX.Element;
 declare function useAgent(): AgentContextValue;
 
 interface AgentWidgetProps {
     show_threads?: boolean;
     show_files?: boolean;
+    show_tool_display_mode_toggle?: boolean;
 }
-declare function AgentWidget({ show_threads, show_files }: AgentWidgetProps): react_jsx_runtime.JSX.Element;
+declare function AgentToolDisplayModeToggle(): react_jsx_runtime.JSX.Element | null;
+declare function AgentWidget({ show_threads, show_files, show_tool_display_mode_toggle, }: AgentWidgetProps): react_jsx_runtime.JSX.Element;
 
 declare function AgentComposer(): react_jsx_runtime.JSX.Element;
 declare function AgentChatPanel(): react_jsx_runtime.JSX.Element;
@@ -94,4 +102,4 @@ declare function AgentThreadList(): react_jsx_runtime.JSX.Element;
 
 declare function AgentFilesPanel(): react_jsx_runtime.JSX.Element;
 
-export { type AgentBlockRenderer, AgentChatPanel, AgentComposer, type AgentContextValue, AgentFilesPanel, type AgentHeaders, AgentProvider, type AgentProviderProps, type AgentRendererProps, type AgentRendererRegistry, AgentThreadList, type AgentThreadListItem, type AgentThreadState, type AgentTodoItem, type AgentUiBlock, AgentWidget, type AgentWidgetProps, type ResolveAgentHeaders, useAgent };
+export { type AgentBlockRenderer, AgentChatPanel, AgentComposer, type AgentContextValue, AgentFilesPanel, type AgentHeaders, AgentProvider, type AgentProviderProps, type AgentRendererProps, type AgentRendererRegistry, AgentThreadList, type AgentThreadListItem, type AgentThreadState, type AgentTodoItem, AgentToolDisplayModeToggle, type AgentUiBlock, AgentWidget, type AgentWidgetProps, type ResolveAgentHeaders, type ToolDisplayMode, useAgent };

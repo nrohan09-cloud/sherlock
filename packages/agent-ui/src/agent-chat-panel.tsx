@@ -4,7 +4,9 @@ import { useMemo, useState } from "react";
 import type { Message } from "@langchain/langgraph-sdk";
 import { useAgent } from "./agent-provider";
 import type { AgentRendererProps, AgentUiBlock } from "./types";
-import { extractTextContent, formatUnknownValue, getToolCalls } from "./utils";
+import { extractTextContent, formatUnknownValue, getToolCalls, getToolOutputSummary } from "./utils";
+
+const SUMMARY_UNAVAILABLE = "Checking the information needed to continue.";
 
 function DefaultBlockRenderer({ block }: AgentRendererProps) {
   if (block.type === "text" || block.type === "markdown") {
@@ -21,8 +23,26 @@ function AgentUiBlockRenderer({ block, message }: { block: AgentUiBlock; message
 }
 
 function ToolResult({ message }: { message: Message }) {
+  const { tool_display_mode } = useAgent();
+
   if (message.type !== "tool") {
     return null;
+  }
+
+  if (tool_display_mode === "summary") {
+    return (
+      <div className="da-tool-list">
+        <div className="da-tool-card da-tool-card--summary">
+          <div className="da-tool-card__row">
+            <div className="da-tool-card__name">Working</div>
+            {message.status ? (
+              <span className={`da-tool-status da-tool-status--${message.status}`}>{message.status}</span>
+            ) : null}
+          </div>
+          <div className="da-tool-summary">{getToolOutputSummary(message) ?? SUMMARY_UNAVAILABLE}</div>
+        </div>
+      </div>
+    );
   }
 
   const artifact = "artifact" in message ? message.artifact : undefined;
@@ -52,8 +72,8 @@ function ToolResult({ message }: { message: Message }) {
 }
 
 function AgentMessage({ message }: { message: Message }) {
-  const { interrupt, ui } = useAgent();
-  const content = extractTextContent(message);
+  const { interrupt, tool_display_mode, ui } = useAgent();
+  const content = message.type === "tool" && tool_display_mode === "summary" ? "" : extractTextContent(message);
   const toolCalls = getToolCalls(message);
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
 
@@ -78,9 +98,18 @@ function AgentMessage({ message }: { message: Message }) {
       {toolCalls.length > 0 ? (
         <div className="da-tool-list">
           {toolCalls.map((toolCall) => (
-            <div key={toolCall.id} className="da-tool-card">
-              <div className="da-tool-card__name">{toolCall.name}</div>
-              <pre className="da-tool-card__args">{JSON.stringify(toolCall.args, null, 2)}</pre>
+            <div
+              key={toolCall.id}
+              className={`da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`}
+            >
+              <div className="da-tool-card__name">
+                {tool_display_mode === "summary" ? "Working" : toolCall.name}
+              </div>
+              {tool_display_mode === "summary" ? (
+                <div className="da-tool-summary">{toolCall.input_summary ?? SUMMARY_UNAVAILABLE}</div>
+              ) : (
+                <pre className="da-tool-card__args">{JSON.stringify(toolCall.args, null, 2)}</pre>
+              )}
             </div>
           ))}
         </div>

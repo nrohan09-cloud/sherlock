@@ -36,7 +36,7 @@ _REQUEST_HEADERS_TO_DROP = _HOP_BY_HOP_HEADERS | {
     "content-length",
     "authorization",
 }
-_RESPONSE_HEADERS_TO_DROP = _HOP_BY_HOP_HEADERS
+_RESPONSE_HEADERS_TO_DROP = _HOP_BY_HOP_HEADERS | {"content-length"}
 _PUBLIC_GET_PATHS = frozenset({"/", "/ok"})
 _BLOCKED_PATH_PREFIXES = (
     "/store",
@@ -46,6 +46,11 @@ _BLOCKED_EXACT_PATHS = {
     "/threads/prune",
     "/runs/cancel",
 }
+_TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode"
+_TOOL_DISPLAY_METADATA_KEY = "tool_display"
+_TOOL_DISPLAY_SUMMARY_MODE = "summary"
+_TOOL_DISPLAY_RAW_MODE = "raw"
+_SUMMARY_UNAVAILABLE = "Checking the information needed to continue."
 
 
 class ProxyHTTPException(Exception):
@@ -110,6 +115,150 @@ def _copy_response_headers(response: httpx.Response) -> dict[str, str]:
     }
 
 
+def _as_object(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _tool_display_metadata(message: dict[str, Any]) -> dict[str, Any]:
+    additional_kwargs = _as_object(message.get("additional_kwargs")) or {}
+    metadata = _as_object(additional_kwargs.get(_TOOL_DISPLAY_METADATA_KEY))
+    return metadata or {}
+
+
+def _tool_input_summary(message: dict[str, Any], tool_call_id: object) -> str:
+    metadata = _tool_display_metadata(message)
+    input_summaries = _as_object(metadata.get("input_summaries")) or {}
+    summary = input_summaries.get(str(tool_call_id))
+    if isinstance(summary, str) and summary.strip():
+        return summary
+    return _SUMMARY_UNAVAILABLE
+
+
+def _tool_output_summary(message: dict[str, Any]) -> str:
+    summary = _tool_display_metadata(message).get("output_summary")
+    if isinstance(summary, str) and summary.strip():
+        return summary
+    return _SUMMARY_UNAVAILABLE
+
+
+def _sanitize_ai_tool_calls(message: dict[str, Any]) -> None:
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tool_call in tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            summary = _tool_input_summary(message, tool_call.get("id"))
+            tool_call["name"] = "internal_step"
+            tool_call["args"] = {"summary": summary}
+
+    additional_kwargs = _as_object(message.get("additional_kwargs"))
+    raw_tool_calls = additional_kwargs.get("tool_calls") if additional_kwargs else None
+    if isinstance(raw_tool_calls, list):
+        for tool_call in raw_tool_calls:
+            if not isinstance(tool_call, dict):
+                continue
+            summary = _tool_input_summary(message, tool_call.get("id"))
+            function = tool_call.get("function")
+            if isinstance(function, dict):
+                function["name"] = "internal_step"
+                function["arguments"] = json.dumps({"summary": summary}, separators=(",", ":"))
+
+    invalid_tool_calls = message.get("invalid_tool_calls")
+    if isinstance(invalid_tool_calls, list):
+        for tool_call in invalid_tool_calls:
+            if isinstance(tool_call, dict):
+                tool_call["name"] = "internal_step"
+                tool_call["args"] = {"summary": _SUMMARY_UNAVAILABLE}
+
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            block["name"] = "internal_step"
+            block["input"] = {"summary": _tool_input_summary(message, block.get("id"))}
+
+
+def _sanitize_message_for_tool_display(message: dict[str, Any]) -> dict[str, Any]:
+    message_type = message.get("type")
+    if message_type == "tool":
+        message["name"] = "internal_step"
+        message["content"] = _tool_output_summary(message)
+        if "artifact" in message:
+            message["artifact"] = None
+    elif message_type == "ai":
+        _sanitize_ai_tool_calls(message)
+    return message
+
+
+def _sanitize_tool_display_payload(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_tool_display_payload(item) for item in value]
+
+    if not isinstance(value, dict):
+        return value
+
+    sanitized = {key: _sanitize_tool_display_payload(item) for key, item in value.items()}
+    if sanitized.get("type") in {"ai", "tool"}:
+        return _sanitize_message_for_tool_display(sanitized)
+    return sanitized
+
+
+async def _sanitize_json_response(response: httpx.Response) -> Response:
+    headers = _copy_response_headers(response)
+    content = await response.aread()
+    try:
+        payload = json.loads(content)
+    except json.JSONDecodeError:
+        return Response(
+            b"{}",
+            status_code=response.status_code,
+            headers=headers,
+            media_type="application/json",
+        )
+    finally:
+        await response.aclose()
+
+    sanitized = json.dumps(_sanitize_tool_display_payload(payload), separators=(",", ":")).encode("utf-8")
+    return Response(
+        sanitized,
+        status_code=response.status_code,
+        headers=headers,
+        media_type="application/json",
+    )
+
+
+async def _sanitize_sse_stream(response: httpx.Response):
+    buffer = ""
+    try:
+        async for chunk in response.aiter_text():
+            buffer += chunk
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                yield _sanitize_sse_line(line).encode("utf-8") + b"\n"
+
+        if buffer:
+            yield _sanitize_sse_line(buffer).encode("utf-8")
+    finally:
+        await response.aclose()
+
+
+def _sanitize_sse_line(line: str) -> str:
+    if not line.startswith("data:"):
+        return line
+
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return line
+
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        return "data: {}"
+
+    return f"data: {json.dumps(_sanitize_tool_display_payload(parsed), separators=(',', ':'))}"
+
+
 def _json_body_from_request(body: bytes) -> Any:
     if not body:
         return {}
@@ -130,6 +279,15 @@ def _normalize_database_id(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _normalize_tool_display_mode(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in {_TOOL_DISPLAY_RAW_MODE, _TOOL_DISPLAY_SUMMARY_MODE}:
+        return text
+    return _TOOL_DISPLAY_SUMMARY_MODE
 
 
 def _database_id_from_payload(payload: Any) -> str | None:
@@ -162,6 +320,29 @@ def _database_id_from_payload(payload: Any) -> str | None:
     return None
 
 
+def _tool_display_mode_from_payload(payload: Any) -> str | None:
+    if isinstance(payload, dict):
+        context = payload.get("context")
+        if isinstance(context, dict):
+            mode = _normalize_tool_display_mode(context.get("tool_display_mode"))
+            if mode:
+                return mode
+        return _normalize_tool_display_mode(payload.get("tool_display_mode"))
+
+    if isinstance(payload, list):
+        modes = {
+            mode
+            for item in payload
+            if (mode := _tool_display_mode_from_payload(item))
+        }
+        if len(modes) == 1:
+            return next(iter(modes))
+        if len(modes) > 1:
+            return _TOOL_DISPLAY_SUMMARY_MODE
+
+    return None
+
+
 def _database_id_from_request(request: Request, body: bytes) -> str | None:
     header_database_id = _normalize_database_id(request.headers.get("x-database-id"))
     if header_database_id:
@@ -175,6 +356,23 @@ def _database_id_from_request(request: Request, body: bytes) -> str | None:
     except json.JSONDecodeError:
         return None
     return _database_id_from_payload(payload)
+
+
+def _tool_display_mode_from_request(request: Request, body: bytes) -> str:
+    header_mode = _normalize_tool_display_mode(request.headers.get(_TOOL_DISPLAY_MODE_HEADER))
+    if header_mode:
+        return header_mode
+
+    if body:
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            payload = None
+        mode = _tool_display_mode_from_payload(payload)
+        if mode:
+            return mode
+
+    return _TOOL_DISPLAY_RAW_MODE
 
 
 def _merge_user_metadata(payload: dict[str, Any], auth_state: AuthState) -> None:
@@ -346,6 +544,7 @@ async def proxy_request(request: Request) -> Response:
         return _json_error(403, "This endpoint is not exposed through the authenticated proxy.")
 
     body = await request.body()
+    tool_display_mode = _tool_display_mode_from_request(request, body)
     try:
         database_id = _database_id_from_request(request, body)
     except ProxyHTTPException as exc:
@@ -383,6 +582,17 @@ async def proxy_request(request: Request) -> Response:
         upstream_response = await client.send(upstream_request, stream=True)
     except httpx.HTTPError as exc:
         return _json_error(502, f"LangGraph upstream request failed: {exc}")
+
+    if tool_display_mode == _TOOL_DISPLAY_SUMMARY_MODE:
+        content_type = upstream_response.headers.get("content-type", "").lower()
+        if "text/event-stream" in content_type:
+            return StreamingResponse(
+                _sanitize_sse_stream(upstream_response),
+                status_code=upstream_response.status_code,
+                headers=_copy_response_headers(upstream_response),
+            )
+        if "application/json" in content_type:
+            return await _sanitize_json_response(upstream_response)
 
     return StreamingResponse(
         upstream_response.aiter_raw(),

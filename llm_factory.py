@@ -1,7 +1,8 @@
 """
 LLM Factory for multi-provider support.
 
-Supports OpenAI, Anthropic, and other providers with automatic fallback logic.
+Supports OpenAI, Azure OpenAI, Anthropic, OpenRouter, Gemini, and other providers
+with automatic fallback logic.
 """
 
 from typing import Optional, Dict, Any, List
@@ -29,7 +30,7 @@ class LLMFactory:
         Create an LLM instance with automatic provider selection and fallback.
         
         Args:
-            provider: LLM provider ("openai", "anthropic", "local")
+            provider: LLM provider ("openai", "azure", "anthropic", "openrouter", "gemini", "local")
             model: Model name
             temperature: Sampling temperature
             **kwargs: Additional provider-specific arguments
@@ -105,6 +106,37 @@ class LLMFactory:
                     api_key=settings.openai_api_key,
                     **kwargs
                 )
+
+            elif provider == "azure":
+                if not settings.azure_openai_api_key:
+                    logger.warning("Azure OpenAI API key not configured")
+                    return None
+                if not settings.azure_openai_endpoint:
+                    logger.warning("Azure OpenAI endpoint not configured")
+                    return None
+
+                from langchain_openai import AzureChatOpenAI
+
+                azure_kwargs = dict(kwargs)
+                max_output_tokens = settings.azure_openai_max_output_tokens
+                if (
+                    max_output_tokens is not None
+                    and "max_completion_tokens" not in azure_kwargs
+                    and "max_tokens" not in azure_kwargs
+                    and "max_output_tokens" not in azure_kwargs
+                ):
+                    azure_kwargs["max_completion_tokens"] = max_output_tokens
+
+                return AzureChatOpenAI(
+                    model=model,
+                    temperature=temperature,
+                    api_key=settings.azure_openai_api_key,
+                    azure_endpoint=settings.azure_openai_endpoint,
+                    api_version=settings.azure_openai_api_version,
+                    azure_deployment=settings.azure_openai_deployment,
+                    use_responses_api=settings.azure_openai_use_responses_api,
+                    **azure_kwargs,
+                )
             
             elif provider == "anthropic":
                 if not settings.anthropic_api_key:
@@ -118,6 +150,34 @@ class LLMFactory:
                     model=anthropic_model,
                     temperature=temperature,
                     api_key=settings.anthropic_api_key,
+                    **kwargs
+                )
+
+            elif provider == "openrouter":
+                if not settings.openrouter_api_key:
+                    logger.warning("OpenRouter API key not configured")
+                    return None
+
+                from langchain_openai import ChatOpenAI
+                return ChatOpenAI(
+                    model=model,
+                    temperature=temperature,
+                    api_key=settings.openrouter_api_key,
+                    base_url=settings.openrouter_base_url,
+                    **kwargs
+                )
+
+            elif provider == "gemini":
+                if not settings.gemini_api_key:
+                    logger.warning("Gemini API key not configured")
+                    return None
+
+                from langchain_openai import ChatOpenAI
+                return ChatOpenAI(
+                    model=model,
+                    temperature=temperature,
+                    api_key=settings.gemini_api_key,
+                    base_url=settings.gemini_base_url,
                     **kwargs
                 )
             
@@ -160,7 +220,7 @@ class LLMFactory:
     @classmethod
     def _get_fallback_providers(cls, primary_provider: str) -> List[str]:
         """Get ordered list of fallback providers."""
-        all_providers = ["openai", "anthropic", "local"]
+        all_providers = ["openai", "azure", "anthropic", "openrouter", "gemini", "local"]
         fallbacks = [p for p in all_providers if p != primary_provider]
         
         # Prioritize providers with available API keys
@@ -168,7 +228,13 @@ class LLMFactory:
         for provider in fallbacks:
             if provider == "openai" and settings.openai_api_key:
                 prioritized.insert(0, provider)
+            elif provider == "azure" and settings.azure_openai_api_key:
+                prioritized.insert(0, provider)
             elif provider == "anthropic" and settings.anthropic_api_key:
+                prioritized.insert(0, provider)
+            elif provider == "openrouter" and settings.openrouter_api_key:
+                prioritized.insert(0, provider)
+            elif provider == "gemini" and settings.gemini_api_key:
                 prioritized.insert(0, provider)
             else:
                 prioritized.append(provider)
@@ -182,8 +248,14 @@ class LLMFactory:
         
         if settings.openai_api_key:
             available.append("openai")
+        if settings.azure_openai_api_key:
+            available.append("azure")
         if settings.anthropic_api_key:
             available.append("anthropic")
+        if settings.openrouter_api_key:
+            available.append("openrouter")
+        if settings.gemini_api_key:
+            available.append("gemini")
         
         # Local is always available if dependencies exist
         try:

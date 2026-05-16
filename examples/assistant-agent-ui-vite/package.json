@@ -1,0 +1,27 @@
+{
+  "name": "assistant-agent-ui-vite-example",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@assistant-ui/core": "^0.1.15",
+    "@assistant-ui/react": "^0.12.26",
+    "@assistant-ui/react-langgraph": "^0.13.11",
+    "@assistant-ui/store": "^0.2.8",
+    "@langchain/langgraph-sdk": "^1.8.8",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@vitejs/plugin-react": "^5.0.4",
+    "typescript": "^5.9.3",
+    "vite": "^7.1.7"
+  }
+}

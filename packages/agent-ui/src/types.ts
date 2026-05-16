@@ -5,6 +5,7 @@ import type { ReactNode, ComponentType } from "react";
 
 export type AgentHeaders = Record<string, string>;
 export type AgentRunContext = Record<string, unknown>;
+export type ToolDisplayMode = "raw" | "summary";
 
 export type ResolveAgentHeaders = (input: {
   deployment_url: string;
@@ -59,6 +60,8 @@ export interface AgentProviderProps {
   initial_thread_id?: string | null;
   run_context?: AgentRunContext;
   run_config?: Config;
+  tool_display_mode?: ToolDisplayMode;
+  allow_tool_display_mode_toggle?: boolean;
 }
 
 export interface AgentContextValue {
@@ -87,4 +90,7 @@ export interface AgentContextValue {
   renderers: AgentRendererRegistry;
   run_context?: AgentRunContext;
   run_config?: Config;
+  tool_display_mode: ToolDisplayMode;
+  set_tool_display_mode: (mode: ToolDisplayMode) => void;
+  allow_tool_display_mode_toggle: boolean;
 }

@@ -7,6 +7,7 @@ with proper validation and type checking.
 
 import json
 from typing import Any, Optional, List
+from urllib.parse import urlparse, urlunparse
 from pydantic import Field, validator, AliasChoices
 from pydantic_settings import BaseSettings
 
@@ -25,6 +26,27 @@ def normalize_sql_database_url(value: Any) -> Optional[str]:
     if text.startswith("postgresql+psycopg2://"):
         return "postgresql+psycopg://" + text[len("postgresql+psycopg2://"):]
     return text
+
+
+def normalize_azure_openai_endpoint(value: Any) -> Optional[str]:
+    """Normalize Azure OpenAI endpoints and full Responses URLs to resource URLs."""
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    parsed = urlparse(text)
+    if not parsed.scheme or not parsed.netloc:
+        return text.rstrip("/")
+
+    openai_path_index = parsed.path.find("/openai")
+    path = parsed.path[:openai_path_index] if openai_path_index >= 0 else parsed.path
+    normalized = urlunparse(
+        (parsed.scheme, parsed.netloc, path.rstrip("/"), "", "", "")
+    )
+    return normalized.rstrip("/")
 
 
 class Settings(BaseSettings):
@@ -105,9 +127,80 @@ class Settings(BaseSettings):
         default=None,
         description="Anthropic API key"
     )
+    openrouter_api_key: Optional[str] = Field(
+        default=None,
+        description="OpenRouter API key",
+        validation_alias=AliasChoices("OPENROUTER_API_KEY", "openrouter_api_key"),
+    )
+    openrouter_base_url: str = Field(
+        default="https://openrouter.ai/api/v1",
+        description="OpenRouter OpenAI-compatible API base URL",
+        validation_alias=AliasChoices("OPENROUTER_BASE_URL", "openrouter_base_url"),
+    )
+    gemini_api_key: Optional[str] = Field(
+        default=None,
+        description="Gemini API key",
+        validation_alias=AliasChoices("GEMINI_API_KEY", "gemini_api_key"),
+    )
+    gemini_base_url: str = Field(
+        default="https://generativelanguage.googleapis.com/v1beta/openai/",
+        description="Gemini OpenAI-compatible API base URL",
+        validation_alias=AliasChoices("GEMINI_BASE_URL", "gemini_base_url"),
+    )
+    azure_openai_api_key: Optional[str] = Field(
+        default=None,
+        description="Azure OpenAI API key",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_API_KEY",
+            "azure_openai_api_key",
+        ),
+    )
+    azure_openai_endpoint: Optional[str] = Field(
+        default="https://aimodel-advista.cognitiveservices.azure.com",
+        description="Azure OpenAI resource endpoint",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_ENDPOINT",
+            "AZURE_API_URL",
+            "azure_openai_endpoint",
+        ),
+    )
+    azure_openai_api_version: str = Field(
+        default="2025-04-01-preview",
+        description="Azure OpenAI REST API version",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_API_VERSION",
+            "azure_openai_api_version",
+        ),
+    )
+    azure_openai_deployment: Optional[str] = Field(
+        default=None,
+        description="Optional Azure OpenAI deployment name",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_DEPLOYMENT",
+            "azure_openai_deployment",
+        ),
+    )
+    azure_openai_use_responses_api: bool = Field(
+        default=True,
+        description="Use Azure OpenAI Responses API for Azure chat models",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_USE_RESPONSES_API",
+            "azure_openai_use_responses_api",
+        ),
+    )
+    azure_openai_max_output_tokens: Optional[int] = Field(
+        default=16384,
+        description="Default Azure OpenAI maximum output tokens",
+        validation_alias=AliasChoices(
+            "AZURE_OPENAI_MAX_OUTPUT_TOKENS",
+            "azure_openai_max_output_tokens",
+        ),
+    )
     default_llm_provider: str = Field(
         default="openai",
-        description="Default LLM provider (openai, anthropic, etc.)"
+        description="Default LLM provider (openai, azure, anthropic, openrouter, gemini, local)",
+        validation_alias=AliasChoices("DEFAULT_LLM_PROVIDER", "default_llm_provider"),
     )
     default_llm_model: str = Field(
         default="gpt-4o",
@@ -251,10 +344,20 @@ class Settings(BaseSettings):
     
     @validator("default_llm_provider")
     def validate_llm_provider(cls, v):
-        valid_providers = ["openai", "anthropic", "local"]
+        valid_providers = ["openai", "azure", "anthropic", "openrouter", "gemini", "local"]
         if v.lower() not in valid_providers:
             raise ValueError(f"default_llm_provider must be one of {valid_providers}")
         return v.lower()
+
+    @validator("azure_openai_endpoint", pre=True)
+    def normalize_azure_openai_endpoint_value(cls, v):
+        return normalize_azure_openai_endpoint(v)
+
+    @validator("azure_openai_max_output_tokens")
+    def validate_azure_openai_max_output_tokens(cls, v):
+        if v is not None and v < 1:
+            raise ValueError("azure_openai_max_output_tokens must be at least 1")
+        return v
 
     @validator("supabase_url", "supabase_jwks_url", "supabase_jwt_issuer", pre=True)
     def normalize_optional_url_like_value(cls, v):

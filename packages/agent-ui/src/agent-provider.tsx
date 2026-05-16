@@ -18,14 +18,21 @@ import type {
   AgentRunContext,
   AgentThreadListItem,
   AgentThreadState,
+  ToolDisplayMode,
 } from "./types";
 import { buildThreadListItem, createMessageId, isUuid } from "./utils";
 
 const AgentContext = createContext<AgentContextValue | null>(null);
+const TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
+
 type SubmitRuntimeOptions = {
   config?: AgentProviderProps["run_config"];
   context?: AgentRunContext;
 };
+
+function normalizeToolDisplayMode(value: unknown): ToolDisplayMode {
+  return value === "raw" ? "raw" : "summary";
+}
 
 async function mergeHeaders(
   requestHeaders: HeadersInit | undefined,
@@ -89,16 +96,25 @@ export function AgentProvider({
   initial_thread_id = null,
   run_context,
   run_config,
+  tool_display_mode,
+  allow_tool_display_mode_toggle = false,
 }: AgentProviderProps) {
   const [threadId, setThreadId] = useState<string | null>(initial_thread_id);
   const [threads, setThreads] = useState<AgentThreadListItem[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [selectedToolDisplayMode, setSelectedToolDisplayMode] = useState<ToolDisplayMode>(() =>
+    normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode),
+  );
   const requestContextRef = useRef({
     assistant_id,
     deployment_url,
     thread_id: initial_thread_id,
   });
+
+  useEffect(() => {
+    setSelectedToolDisplayMode(normalizeToolDisplayMode(tool_display_mode ?? run_context?.tool_display_mode));
+  }, [run_context, tool_display_mode]);
 
   useEffect(() => {
     requestContextRef.current = {
@@ -108,10 +124,18 @@ export function AgentProvider({
     };
   }, [assistant_id, deployment_url, threadId]);
 
+  const clientHeaders = useMemo(
+    () => ({
+      ...(headers ?? {}),
+      [TOOL_DISPLAY_MODE_HEADER]: selectedToolDisplayMode,
+    }),
+    [headers, selectedToolDisplayMode],
+  );
+
   const client = useMemo(() => {
     return new Client<AgentThreadState>({
       apiUrl: deployment_url,
-      defaultHeaders: headers,
+      defaultHeaders: clientHeaders,
       onRequest: async (_url, init) => {
         if (!resolve_headers) {
           return init;
@@ -125,11 +149,11 @@ export function AgentProvider({
 
         return {
           ...init,
-          headers: await mergeHeaders(init.headers, headers ?? {}, nextHeaders),
+          headers: await mergeHeaders(init.headers, clientHeaders, nextHeaders),
         };
       },
     });
-  }, [deployment_url, headers, resolve_headers]);
+  }, [clientHeaders, deployment_url, resolve_headers]);
 
   const refreshThreads = useCallback(async () => {
     setThreadsLoading(true);
@@ -164,10 +188,11 @@ export function AgentProvider({
   const runContext = useMemo(() => {
     const nextContext: AgentRunContext = {
       ...(run_context ?? {}),
+      tool_display_mode: selectedToolDisplayMode,
     };
 
     return Object.keys(nextContext).length > 0 ? nextContext : undefined;
-  }, [run_context]);
+  }, [run_context, selectedToolDisplayMode]);
 
   const submitRuntimeOptions = useMemo(
     () => buildSubmitRuntimeOptions(run_config, runContext),
@@ -265,6 +290,9 @@ export function AgentProvider({
     renderers: renderers ?? {},
     run_context,
     run_config,
+    tool_display_mode: selectedToolDisplayMode,
+    set_tool_display_mode: (mode) => setSelectedToolDisplayMode(normalizeToolDisplayMode(mode)),
+    allow_tool_display_mode_toggle,
   };
 
   return <AgentContext.Provider value={contextValue}>{children}</AgentContext.Provider>;
