@@ -172,12 +172,11 @@ class LLMFactory:
                     logger.warning("Gemini API key not configured")
                     return None
 
-                from langchain_openai import ChatOpenAI
-                return ChatOpenAI(
+                from langchain_google_genai import ChatGoogleGenerativeAI
+                return ChatGoogleGenerativeAI(
                     model=model,
                     temperature=temperature,
-                    api_key=settings.gemini_api_key,
-                    base_url=settings.gemini_base_url,
+                    google_api_key=settings.gemini_api_key,
                     **kwargs
                 )
             
