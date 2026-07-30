@@ -491,7 +491,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "deepagents", specifier = ">=0.4.4" },
+    { name = "deepagents", specifier = "==0.4.5" },
     { name = "google-api-core", specifier = ">=2.30.0" },
     { name = "google-cloud-bigquery", specifier = ">=3.40.1" },
     { name = "httpx", specifier = ">=0.28.1" },
