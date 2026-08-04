@@ -295,6 +295,360 @@ function AssistantAgentChartRenderer({ data }) {
   ] });
 }
 
+// src/langgraph-stream-reconciler.ts
+var AI_MESSAGE_TYPES = /* @__PURE__ */ new Set([
+  "ai",
+  "aimessage",
+  "aimessagechunk",
+  "assistant"
+]);
+var STREAM_IDENTITY_METADATA_KEYS = [
+  "langgraph_checkpoint_ns",
+  "checkpoint_ns",
+  "langgraph_step",
+  "langgraph_node",
+  "langgraph_task_idx"
+];
+function asRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : void 0;
+}
+function nonEmptyString(value) {
+  return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function isAssistantMessage(message) {
+  for (const value of [message.type, message.role]) {
+    if (typeof value !== "string") {
+      continue;
+    }
+    const normalized = value.toLowerCase().replace(/[^a-z]/g, "");
+    if (AI_MESSAGE_TYPES.has(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+function textFromContent(content) {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content.map((part) => {
+    const record = asRecord(part);
+    if (!record) {
+      return "";
+    }
+    const type = record.type;
+    if (type !== "text" && type !== "text_delta" && type !== "output_text") {
+      return "";
+    }
+    return typeof record.text === "string" ? record.text : "";
+  }).join("");
+}
+function addToolCallId(target, value) {
+  const id = nonEmptyString(value);
+  if (id) {
+    target.add(id);
+  }
+}
+function toolCallIdsFromMessage(message) {
+  const result = /* @__PURE__ */ new Set();
+  for (const key of ["tool_calls", "tool_call_chunks"]) {
+    const calls = message[key];
+    if (!Array.isArray(calls)) {
+      continue;
+    }
+    for (const call of calls) {
+      const record = asRecord(call);
+      if (record) {
+        addToolCallId(result, record.id);
+      }
+    }
+  }
+  if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      const record = asRecord(part);
+      if (!record) {
+        continue;
+      }
+      if (record.type === "function_call") {
+        addToolCallId(result, record.call_id ?? record.id);
+      } else if (record.type === "tool_use") {
+        addToolCallId(result, record.id);
+      }
+    }
+  }
+  return result;
+}
+function eventParts(event) {
+  const separator = event.indexOf("|");
+  if (separator === -1) {
+    return { type: event, namespace: void 0 };
+  }
+  return {
+    type: event.slice(0, separator),
+    namespace: event.slice(separator + 1)
+  };
+}
+function logicalStreamKey(metadata, namespace) {
+  if (!metadata) {
+    return namespace ? JSON.stringify([namespace]) : void 0;
+  }
+  const identity = STREAM_IDENTITY_METADATA_KEYS.map((key) => metadata[key]);
+  if (!namespace && identity.every((value) => value === void 0)) {
+    return void 0;
+  }
+  return JSON.stringify([namespace ?? null, ...identity]);
+}
+function createState() {
+  const randomId = globalThis.crypto?.randomUUID?.();
+  return {
+    byId: /* @__PURE__ */ new Map(),
+    byLogicalKey: /* @__PURE__ */ new Map(),
+    records: [],
+    nextOrder: 0,
+    syntheticPrefix: randomId ?? Math.random().toString(36).slice(2)
+  };
+}
+function createStreamRecord(state, id, logicalKey) {
+  const order = state.nextOrder++;
+  const record = {
+    canonicalId: id ?? `aaui-stream-${state.syntheticPrefix}-${order + 1}`,
+    ids: /* @__PURE__ */ new Set(),
+    order,
+    text: "",
+    toolCallIds: /* @__PURE__ */ new Set(),
+    finished: false
+  };
+  state.records.push(record);
+  if (logicalKey) {
+    state.byLogicalKey.set(logicalKey, record);
+  }
+  return record;
+}
+function registerMessageId(state, record, id) {
+  if (!id) {
+    return;
+  }
+  record.ids.add(id);
+  state.byId.set(id, record);
+}
+function recordForStreamChunk(state, message, metadata, namespace) {
+  const id = nonEmptyString(message.id);
+  const logicalKey = logicalStreamKey(metadata, namespace);
+  const recordById = id ? state.byId.get(id) : void 0;
+  if (recordById) {
+    return recordById;
+  }
+  const recordByLogicalKey = logicalKey ? state.byLogicalKey.get(logicalKey) : void 0;
+  if (recordByLogicalKey && !recordByLogicalKey.finished) {
+    registerMessageId(state, recordByLogicalKey, id);
+    return recordByLogicalKey;
+  }
+  const record = createStreamRecord(state, id, logicalKey);
+  registerMessageId(state, record, id);
+  registerMessageId(state, record, record.canonicalId);
+  return record;
+}
+function addStreamChunk(record, message) {
+  record.text += textFromContent(message.content);
+  for (const id of toolCallIdsFromMessage(message)) {
+    record.toolCallIds.add(id);
+  }
+  record.finished = message.chunk_position === "last";
+}
+function latestRecord(records) {
+  return records.reduce(
+    (latest, record) => !latest || record.order > latest.order ? record : latest,
+    void 0
+  );
+}
+function matchingStreamRecord(state, message, maxOrder = Number.POSITIVE_INFINITY) {
+  const id = nonEmptyString(message.id);
+  if (id) {
+    const byId = state.byId.get(id);
+    if (byId) {
+      return byId;
+    }
+  }
+  const text = textFromContent(message.content);
+  if (text) {
+    const match = latestRecord(
+      state.records.filter(
+        (record) => record.order < maxOrder && record.text.length > 0 && record.text === text
+      )
+    );
+    if (match) {
+      return match;
+    }
+  }
+  const toolCallIds = toolCallIdsFromMessage(message);
+  if (toolCallIds.size > 0) {
+    return latestRecord(
+      state.records.filter(
+        (record) => record.order < maxOrder && [...toolCallIds].some(
+          (toolCallId) => record.toolCallIds.has(toolCallId)
+        )
+      )
+    );
+  }
+  return void 0;
+}
+function uniqueEmptyInProgressRecord(state, maxOrder) {
+  const candidates = state.records.filter(
+    (record) => record.order < maxOrder && !record.finished && record.text.length === 0 && record.toolCallIds.size === 0
+  );
+  return candidates.length === 1 ? candidates[0] : void 0;
+}
+function setMessageSnapshot(record, message, finished) {
+  const text = textFromContent(message.content);
+  if (text) {
+    record.text = text;
+  }
+  for (const id of toolCallIdsFromMessage(message)) {
+    record.toolCallIds.add(id);
+  }
+  record.finished || (record.finished = finished);
+}
+function reconcileSnapshotMessage(state, value, finished, maxMatchingOrder) {
+  const message = asRecord(value);
+  if (!message || !isAssistantMessage(message)) {
+    return value;
+  }
+  const originalId = nonEmptyString(message.id);
+  const record = matchingStreamRecord(state, message, maxMatchingOrder) ?? (!finished ? uniqueEmptyInProgressRecord(state, maxMatchingOrder) : void 0) ?? createStreamRecord(state, originalId, void 0);
+  registerMessageId(state, record, originalId);
+  registerMessageId(state, record, record.canonicalId);
+  setMessageSnapshot(record, message, finished);
+  if (originalId === record.canonicalId) {
+    return value;
+  }
+  return {
+    ...message,
+    id: record.canonicalId
+  };
+}
+function reconcileSnapshotArray(state, messages, finished) {
+  const maxMatchingOrder = state.nextOrder;
+  let changed = false;
+  const reconciled = messages.map((message) => {
+    const next = reconcileSnapshotMessage(
+      state,
+      message,
+      finished,
+      maxMatchingOrder
+    );
+    changed || (changed = next !== message);
+    return next;
+  });
+  return { messages: reconciled, changed };
+}
+function reconcileCompletedMessage(state, value) {
+  const message = asRecord(value);
+  if (!message || !isAssistantMessage(message)) {
+    return value;
+  }
+  const record = matchingStreamRecord(state, message);
+  if (!record) {
+    return value;
+  }
+  const originalId = nonEmptyString(message.id);
+  registerMessageId(state, record, originalId);
+  setMessageSnapshot(record, message, true);
+  if (originalId === record.canonicalId) {
+    return value;
+  }
+  return {
+    ...message,
+    id: record.canonicalId
+  };
+}
+function reconcileMessageArray(state, messages) {
+  let changed = false;
+  const reconciled = messages.map((message) => {
+    const next = reconcileCompletedMessage(state, message);
+    changed || (changed = next !== message);
+    return next;
+  });
+  return { messages: reconciled, changed };
+}
+function reconcileStatePayload(state, value, includeNestedUpdates) {
+  const payload = asRecord(value);
+  if (!payload) {
+    return value;
+  }
+  let changed = false;
+  let result = payload;
+  if (Array.isArray(payload.messages)) {
+    const reconciled = reconcileMessageArray(state, payload.messages);
+    if (reconciled.changed) {
+      result = { ...result, messages: reconciled.messages };
+      changed = true;
+    }
+  }
+  if (includeNestedUpdates) {
+    for (const [key, nestedValue] of Object.entries(payload)) {
+      const nested = asRecord(nestedValue);
+      if (!nested || !Array.isArray(nested.messages)) {
+        continue;
+      }
+      const reconciled = reconcileMessageArray(state, nested.messages);
+      if (!reconciled.changed) {
+        continue;
+      }
+      if (!changed) {
+        result = { ...result };
+        changed = true;
+      }
+      result[key] = { ...nested, messages: reconciled.messages };
+    }
+  }
+  return changed ? result : value;
+}
+function reconcileStreamEvent(state, event) {
+  const { type, namespace } = eventParts(event.event);
+  if (type === "messages" && Array.isArray(event.data)) {
+    const message = asRecord(event.data[0]);
+    const metadata = asRecord(event.data[1]);
+    if (!message || !isAssistantMessage(message)) {
+      return event;
+    }
+    const record = recordForStreamChunk(state, message, metadata, namespace);
+    addStreamChunk(record, message);
+    if (message.id === record.canonicalId) {
+      return event;
+    }
+    return {
+      ...event,
+      data: [{ ...message, id: record.canonicalId }, ...event.data.slice(1)]
+    };
+  }
+  if ((type === "messages/partial" || type === "messages/complete") && Array.isArray(event.data)) {
+    const reconciled = reconcileSnapshotArray(
+      state,
+      event.data,
+      type === "messages/complete"
+    );
+    return reconciled.changed ? { ...event, data: reconciled.messages } : event;
+  }
+  if (type === "updates" && !namespace) {
+    const data = reconcileStatePayload(state, event.data, true);
+    return data === event.data ? event : { ...event, data };
+  }
+  if (type === "values" && !namespace) {
+    const data = reconcileStatePayload(state, event.data, false);
+    return data === event.data ? event : { ...event, data };
+  }
+  return event;
+}
+async function* reconcileLangGraphStream(source) {
+  const state = createState();
+  for await (const event of source) {
+    yield reconcileStreamEvent(state, event);
+  }
+}
+
 // src/page-context.tsx
 import {
   createContext as createContext2,
@@ -445,10 +799,17 @@ var BUILT_IN_RENDERERS = {
 var THREAD_LIST_LIMIT = 50;
 var THREAD_METADATA_ARCHIVED_KEY = "aaui_archived";
 var THREAD_METADATA_TITLE_KEY = "title";
+var TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
 function hasKeys(value) {
   return Object.keys(value).length > 0;
 }
-function asRecord(value) {
+function normalizeToolDisplayMode(value) {
+  if (value === "raw" || value === "summary" || value === "hidden") {
+    return value;
+  }
+  return value == null ? "raw" : "summary";
+}
+function asRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
 }
 function firstString(...values) {
@@ -474,7 +835,7 @@ function textFromUnknown(value, seen = /* @__PURE__ */ new WeakSet(), depth = 0)
     const text = value.map((item) => textFromUnknown(item, seen, depth + 1)).filter((item) => Boolean(item)).join(" ");
     return text || void 0;
   }
-  const record = asRecord(value);
+  const record = asRecord2(value);
   if (!hasKeys(record)) {
     return void 0;
   }
@@ -492,8 +853,8 @@ function compactThreadTitle(text) {
   return normalized.length > 64 ? `${normalized.slice(0, 61).trim()}...` : normalized;
 }
 function getThreadTitle(thread) {
-  const metadata = asRecord(thread.metadata);
-  const extracted = asRecord(thread.extracted);
+  const metadata = asRecord2(thread.metadata);
+  const extracted = asRecord2(thread.extracted);
   return compactThreadTitle(
     firstString(
       metadata[THREAD_METADATA_TITLE_KEY],
@@ -504,7 +865,7 @@ function getThreadTitle(thread) {
 }
 function getTitleFromThreadMessages(messages) {
   for (const message of messages) {
-    const record = asRecord(message);
+    const record = asRecord2(message);
     if (record.role !== "user") {
       continue;
     }
@@ -519,7 +880,7 @@ function getThreadMetadataBase(current) {
   const metadata = {};
   const databaseId = current.run_context?.database_id;
   if (typeof databaseId === "string" && databaseId.trim()) {
-    metadata.database_id = databaseId;
+    metadata.database_id = databaseId.trim();
   }
   return metadata;
 }
@@ -527,7 +888,7 @@ async function updateThreadMetadata(client, threadId, metadataPatch) {
   const thread = await client.threads.get(threadId);
   await client.threads.update(threadId, {
     metadata: {
-      ...asRecord(thread.metadata),
+      ...asRecord2(thread.metadata),
       ...metadataPatch
     }
   });
@@ -639,7 +1000,12 @@ function AssistantAgentProvider({
       const resolvedHeaders = await current.resolve_headers?.(
         buildPageContextInput(input)
       );
-      return mergeHeaders(current.headers, resolvedHeaders);
+      return {
+        ...mergeHeaders(current.headers, resolvedHeaders) ?? {},
+        [TOOL_DISPLAY_MODE_HEADER]: normalizeToolDisplayMode(
+          current.run_context?.tool_display_mode
+        )
+      };
     },
     []
   );
@@ -693,7 +1059,10 @@ function AssistantAgentProvider({
         thread_id
       });
       const context = {
-        ...current.run_context ?? {}
+        ...current.run_context ?? {},
+        tool_display_mode: normalizeToolDisplayMode(
+          current.run_context?.tool_display_mode
+        )
       };
       if (hasKeys(pageContext)) {
         context.page_context = pageContext;
@@ -728,15 +1097,20 @@ function AssistantAgentProvider({
         ...safeRunConfig && { config: safeRunConfig },
         ...context && { context }
       };
-      return client.runs.stream(externalId, current.assistant_id, payload);
+      return reconcileLangGraphStream(
+        client.runs.stream(externalId, current.assistant_id, payload)
+      );
     },
     [createClient, resolveLangGraphContext]
   );
   const threadListAdapter = useMemo2(
     () => ({
       list: async () => {
+        const current = propsRef.current;
         const client = await createClient(null);
+        const metadata = getThreadMetadataBase(current);
         const threads = await client.threads.search({
+          ...hasKeys(metadata) ? { metadata } : {},
           limit: THREAD_LIST_LIMIT,
           sortBy: "updated_at",
           sortOrder: "desc",
@@ -747,8 +1121,8 @@ function AssistantAgentProvider({
         });
         return {
           threads: threads.map((thread) => {
-            const metadata = asRecord(thread.metadata);
-            const archived = metadata[THREAD_METADATA_ARCHIVED_KEY] === true;
+            const metadata2 = asRecord2(thread.metadata);
+            const archived = metadata2[THREAD_METADATA_ARCHIVED_KEY] === true;
             return {
               status: archived ? "archived" : "regular",
               remoteId: thread.thread_id,
@@ -806,7 +1180,7 @@ function AssistantAgentProvider({
         const thread = await client.threads.get(
           threadId
         );
-        const metadata = asRecord(thread.metadata);
+        const metadata = asRecord2(thread.metadata);
         const archived = metadata[THREAD_METADATA_ARCHIVED_KEY] === true;
         return {
           status: archived ? "archived" : "regular",
@@ -822,8 +1196,11 @@ function AssistantAgentProvider({
     unstable_allowCancellation: true,
     stream,
     create: async () => {
+      const current = propsRef.current;
       const client = await createClient(null);
-      const thread = await client.threads.create();
+      const thread = await client.threads.create({
+        metadata: getThreadMetadataBase(current)
+      });
       return { externalId: thread.thread_id };
     },
     load: async (threadId, config) => {
@@ -863,6 +1240,9 @@ function AssistantAgentProvider({
     () => ({
       deployment_url,
       assistant_id,
+      tool_display_mode: normalizeToolDisplayMode(
+        run_context?.tool_display_mode
+      ),
       run_context,
       run_config,
       renderers: mergedRenderers,
@@ -872,6 +1252,7 @@ function AssistantAgentProvider({
     [
       deployment_url,
       assistant_id,
+      run_context?.tool_display_mode,
       run_context,
       run_config,
       mergedRenderers,
@@ -899,9 +1280,9 @@ function AssistantAgentProvider({
 import {
   ActionBarPrimitive,
   AuiIf,
-  BranchPickerPrimitive,
   ComposerPrimitive,
   MessagePrimitive,
+  SelectionToolbarPrimitive,
   ThreadListItemPrimitive,
   ThreadListPrimitive,
   ThreadPrimitive,
@@ -916,17 +1297,65 @@ import {
 } from "@assistant-ui/react-langgraph";
 import { useEffect as useEffect4, useMemo as useMemo4, useRef as useRef4, useState as useState2 } from "react";
 
+// src/assistant-markdown.tsx
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { jsx as jsx3 } from "react/jsx-runtime";
+var remarkPlugins = [remarkGfm];
+function AssistantMarkdownText({
+  children,
+  className
+}) {
+  if (!children) {
+    return null;
+  }
+  return /* @__PURE__ */ jsx3("div", { className, children: /* @__PURE__ */ jsx3(ReactMarkdown, { remarkPlugins, children }) });
+}
+
+// src/hidden-progress.ts
+function normalizeHiddenProgressSummary(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return normalizeHiddenProgressSummary(
+      value.summary
+    );
+  }
+  if (typeof value !== "string") {
+    return void 0;
+  }
+  const text = value.trim().replace(/\s+/g, " ");
+  if (text.length < 3 || text.length > 96 || text.split(" ").length > 12 || !/^[A-Za-z][A-Za-z\s,.!?'’-]*$/.test(text)) {
+    return void 0;
+  }
+  return text;
+}
+function getAssistantHiddenProgressLabel(parts, active) {
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const part = parts[index];
+    if (part.type !== "tool-call") {
+      continue;
+    }
+    const summary = normalizeHiddenProgressSummary(part.result) ?? normalizeHiddenProgressSummary(part.args);
+    if (summary) {
+      return summary;
+    }
+    if (part.isError === true || part.is_error === true) {
+      return "Trying a different approach.";
+    }
+  }
+  return active ? "Gathering relevant information." : "Analyzing the findings.";
+}
+
 // src/part-disclosure.tsx
 import { useCallback as useCallback2, useEffect as useEffect3, useMemo as useMemo3, useRef as useRef3, useState } from "react";
 import { useScrollLock } from "@assistant-ui/react";
-import { jsx as jsx3, jsxs as jsxs3 } from "react/jsx-runtime";
+import { jsx as jsx4, jsxs as jsxs3 } from "react/jsx-runtime";
 var SCROLL_LOCK_DURATION_MS = 160;
 function isAssistantDisclosureStatusActive(status) {
   return status?.type === "running" || status?.type === "requires-action";
 }
 function DisclosureIcon({ kind }) {
   if (kind === "tool") {
-    return /* @__PURE__ */ jsx3(
+    return /* @__PURE__ */ jsx4(
       "svg",
       {
         "aria-hidden": "true",
@@ -937,7 +1366,7 @@ function DisclosureIcon({ kind }) {
         strokeWidth: "2",
         strokeLinecap: "round",
         strokeLinejoin: "round",
-        children: /* @__PURE__ */ jsx3("path", { d: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.2-3.2a6 6 0 0 1-7.8 7.8L7 20l-3-3 6.1-6.1a6 6 0 0 1 7.8-7.8Z" })
+        children: /* @__PURE__ */ jsx4("path", { d: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.2-3.2a6 6 0 0 1-7.8 7.8L7 20l-3-3 6.1-6.1a6 6 0 0 1 7.8-7.8Z" })
       }
     );
   }
@@ -953,15 +1382,15 @@ function DisclosureIcon({ kind }) {
       strokeLinecap: "round",
       strokeLinejoin: "round",
       children: [
-        /* @__PURE__ */ jsx3("path", { d: "M12 3a6 6 0 0 0-4 10.5V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-3.5A6 6 0 0 0 12 3Z" }),
-        /* @__PURE__ */ jsx3("path", { d: "M9.5 21h5" }),
-        /* @__PURE__ */ jsx3("path", { d: "M10 14h4" })
+        /* @__PURE__ */ jsx4("path", { d: "M12 3a6 6 0 0 0-4 10.5V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-3.5A6 6 0 0 0 12 3Z" }),
+        /* @__PURE__ */ jsx4("path", { d: "M9.5 21h5" }),
+        /* @__PURE__ */ jsx4("path", { d: "M10 14h4" })
       ]
     }
   );
 }
 function ChevronIcon() {
-  return /* @__PURE__ */ jsx3(
+  return /* @__PURE__ */ jsx4(
     "svg",
     {
       "aria-hidden": "true",
@@ -972,7 +1401,7 @@ function ChevronIcon() {
       strokeWidth: "2",
       strokeLinecap: "round",
       strokeLinejoin: "round",
-      children: /* @__PURE__ */ jsx3("path", { d: "m6 9 6 6 6-6" })
+      children: /* @__PURE__ */ jsx4("path", { d: "m6 9 6 6 6-6" })
     }
   );
 }
@@ -1032,16 +1461,16 @@ function AssistantDisclosure({
             "aria-expanded": open,
             onClick: handleToggle,
             children: [
-              showIcon ? /* @__PURE__ */ jsx3(DisclosureIcon, { kind }) : null,
+              showIcon ? /* @__PURE__ */ jsx4(DisclosureIcon, { kind }) : null,
               /* @__PURE__ */ jsxs3("span", { className: "aaui-part-disclosure__label", children: [
-                /* @__PURE__ */ jsx3("span", { children: title }),
-                subtitle ? /* @__PURE__ */ jsx3("span", { className: "aaui-part-disclosure__subtitle", children: subtitle }) : null
+                /* @__PURE__ */ jsx4("span", { children: title }),
+                subtitle ? /* @__PURE__ */ jsx4("span", { className: "aaui-part-disclosure__subtitle", children: subtitle }) : null
               ] }),
-              /* @__PURE__ */ jsx3(ChevronIcon, {})
+              /* @__PURE__ */ jsx4(ChevronIcon, {})
             ]
           }
         ),
-        open ? /* @__PURE__ */ jsx3(
+        open ? /* @__PURE__ */ jsx4(
           "div",
           {
             className: [
@@ -1097,7 +1526,7 @@ function splitAssistantThoughtBlocks(text) {
 }
 
 // src/assistant-agent-thread.tsx
-import { Fragment, jsx as jsx4, jsxs as jsxs4 } from "react/jsx-runtime";
+import { Fragment, jsx as jsx5, jsxs as jsxs4 } from "react/jsx-runtime";
 function Icon({ name }) {
   const paths = {
     "arrow-down": ["M12 5v14", "M19 12l-7 7-7-7"],
@@ -1105,13 +1534,14 @@ function Icon({ name }) {
     "arrow-right": ["M5 12h14", "M12 5l7 7-7 7"],
     check: ["M20 6 9 17l-5-5"],
     copy: ["M8 8h11v11H8z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"],
-    edit: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"],
+    quote: ["M3 21c3 0 6-2 6-7V5H3v8h4c0 3-1 5-4 6v2Z", "M14 21c3 0 6-2 6-7V5h-6v8h4c0 3-1 5-4 6v2Z"],
     refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
     send: ["M22 2 11 13", "M22 2 15 22l-4-9-9-4Z"],
     spark: ["M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7Z", "M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7Z"],
-    square: ["M6 6h12v12H6z"]
+    square: ["M6 6h12v12H6z"],
+    x: ["M18 6 6 18", "M6 6l12 12"]
   };
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     "svg",
     {
       "aria-hidden": "true",
@@ -1122,7 +1552,7 @@ function Icon({ name }) {
       strokeWidth: "2",
       strokeLinecap: "round",
       strokeLinejoin: "round",
-      children: paths[name].map((path) => /* @__PURE__ */ jsx4("path", { d: path }, path))
+      children: paths[name].map((path) => /* @__PURE__ */ jsx5("path", { d: path }, path))
     }
   );
 }
@@ -1245,6 +1675,70 @@ function findLastIndex(items, predicate) {
   }
   return -1;
 }
+function firstString2(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+  return void 0;
+}
+function buildAssistantWorkSteps(parts) {
+  const steps = [];
+  parts.forEach((part, partIndex) => {
+    const record = part;
+    const active = isAssistantDisclosureStatusActive(part.status);
+    if (part.type === "reasoning") {
+      const content = typeof part.text === "string" ? part.text.trim() : "";
+      if (content) {
+        steps.push({
+          id: `reasoning-${partIndex}`,
+          kind: "reasoning",
+          title: "Reasoning",
+          statusLabel: active ? "Streaming" : void 0,
+          active,
+          error: false,
+          content
+        });
+      }
+      return;
+    }
+    if (part.type === "tool-call") {
+      const isError = Boolean(record.isError ?? record.is_error);
+      steps.push({
+        id: `tool-${partIndex}`,
+        kind: "tool",
+        title: firstString2(record.toolName, record.tool_name, record.name) ?? "Tool call",
+        statusLabel: isError ? "Error" : active ? "Running" : void 0,
+        active,
+        error: isError,
+        content: stringifyData(record.result ?? record.args)
+      });
+      return;
+    }
+    if (part.type === "text" && part.text) {
+      splitAssistantThoughtBlocks(part.text).forEach((thoughtPart, thoughtIndex) => {
+        if (thoughtPart.type !== "thought") {
+          return;
+        }
+        const content = thoughtPart.text.trim();
+        if (!content) {
+          return;
+        }
+        steps.push({
+          id: `text-${partIndex}-thought-${thoughtIndex}`,
+          kind: "reasoning",
+          title: "Reasoning",
+          statusLabel: active ? "Streaming" : void 0,
+          active,
+          error: false,
+          content
+        });
+      });
+    }
+  });
+  return steps;
+}
 function usePartGroupDisclosureState({
   startIndex,
   endIndex,
@@ -1273,13 +1767,13 @@ function AssistantTextPart({ text, status }) {
     (part) => part.type === "thought"
   );
   if (role !== "assistant") {
-    return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-text", children: text });
+    return /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-text", children: text });
   }
   if (parts.length === 1 && parts[0]?.type === "text") {
-    return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-text", children: parts[0].text });
+    return /* @__PURE__ */ jsx5(AssistantMarkdownText, { className: "aaui-primitives-markdown", children: parts[0].text });
   }
-  return /* @__PURE__ */ jsx4(Fragment, { children: parts.map(
-    (part, index) => part.type === "thought" ? /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(Fragment, { children: parts.map(
+    (part, index) => part.type === "thought" ? /* @__PURE__ */ jsx5(
       AssistantDisclosure,
       {
         kind: "reasoning",
@@ -1291,49 +1785,63 @@ function AssistantTextPart({ text, status }) {
         children: part.text
       },
       `thought-${index}`
-    ) : /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-text", children: part.text }, `text-${index}`)
+    ) : /* @__PURE__ */ jsx5(
+      AssistantMarkdownText,
+      {
+        className: "aaui-primitives-markdown",
+        children: part.text
+      },
+      `text-${index}`
+    )
   ) });
 }
 function AssistantAnswerTextPart({ text }) {
   const role = useAuiState((state) => state.message.role);
   if (role !== "assistant") {
-    return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-text", children: text });
+    return /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-text", children: text });
   }
   const textParts = splitAssistantThoughtBlocks(text).filter((part) => part.type === "text" && part.text.trim().length > 0).map((part) => part.text.trim());
   if (textParts.length === 0) {
     return null;
   }
-  return /* @__PURE__ */ jsx4(Fragment, { children: textParts.map((part, index) => /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-text", children: part }, `answer-text-${index}`)) });
+  return /* @__PURE__ */ jsx5(Fragment, { children: textParts.map((part, index) => /* @__PURE__ */ jsx5(
+    AssistantMarkdownText,
+    {
+      className: "aaui-primitives-markdown",
+      children: part
+    },
+    `answer-text-${index}`
+  )) });
 }
 function AssistantWorkTextPart({ text }) {
   const thoughtParts = splitAssistantThoughtBlocks(text).filter((part) => part.type === "thought" && part.text.trim().length > 0).map((part) => part.text.trim());
   if (thoughtParts.length === 0) {
     return null;
   }
-  return /* @__PURE__ */ jsx4(Fragment, { children: thoughtParts.map((part, index) => /* @__PURE__ */ jsxs4("section", { className: "aaui-primitives-work-detail", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-work-detail__label", children: "Reasoning" }),
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-reasoning-text", children: part })
+  return /* @__PURE__ */ jsx5(Fragment, { children: thoughtParts.map((part, index) => /* @__PURE__ */ jsxs4("section", { className: "aaui-primitives-work-detail", children: [
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-work-detail__label", children: "Reasoning" }),
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-reasoning-text", children: part })
   ] }, `work-thought-${index}`)) });
 }
 function AssistantReasoningPart({ text }) {
-  return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-reasoning-text", children: text });
+  return /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-reasoning-text", children: text });
 }
 function AssistantSourcePart({ title, url }) {
-  return /* @__PURE__ */ jsx4("a", { className: "aaui-primitives-source", href: url, target: "_blank", rel: "noreferrer", children: title ?? url });
+  return /* @__PURE__ */ jsx5("a", { className: "aaui-primitives-source", href: url, target: "_blank", rel: "noreferrer", children: title ?? url });
 }
 function AssistantImagePart({ image, filename }) {
-  return /* @__PURE__ */ jsx4("img", { className: "aaui-primitives-image", src: image, alt: filename ?? "" });
+  return /* @__PURE__ */ jsx5("img", { className: "aaui-primitives-image", src: image, alt: filename ?? "" });
 }
 function AssistantFilePart({ filename, mimeType }) {
-  return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-file", children: filename ?? mimeType });
+  return /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-file", children: filename ?? mimeType });
 }
 function AssistantDataPart(props) {
   const { renderers } = useAssistantAgent();
   const Renderer = renderers[props.name];
   if (Renderer) {
-    return /* @__PURE__ */ jsx4(Renderer, { type: props.name, data: props.data });
+    return /* @__PURE__ */ jsx5(Renderer, { type: props.name, data: props.data });
   }
-  return /* @__PURE__ */ jsx4("pre", { className: "aaui-primitives-pre", children: stringifyData(props.data) });
+  return /* @__PURE__ */ jsx5("pre", { className: "aaui-primitives-pre", children: stringifyData(props.data) });
 }
 function AssistantToolPart({
   toolName,
@@ -1343,7 +1851,7 @@ function AssistantToolPart({
   status
 }) {
   const active = isAssistantDisclosureStatusActive(status);
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     AssistantDisclosure,
     {
       kind: "tool",
@@ -1353,7 +1861,7 @@ function AssistantToolPart({
       highlighted: Boolean(isError),
       defaultOpen: Boolean(isError),
       className: "aaui-primitives-tool",
-      children: /* @__PURE__ */ jsx4("pre", { children: stringifyData(result ?? args) })
+      children: /* @__PURE__ */ jsx5("pre", { children: stringifyData(result ?? args) })
     }
   );
 }
@@ -1374,16 +1882,16 @@ function AssistantWorkToolPart({
       children: [
         /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-work-detail__label", children: [
           toolName,
-          isError ? /* @__PURE__ */ jsx4("span", { children: "Error" }) : active ? /* @__PURE__ */ jsx4("span", { children: "Running" }) : null
+          isError ? /* @__PURE__ */ jsx5("span", { children: "Error" }) : active ? /* @__PURE__ */ jsx5("span", { children: "Running" }) : null
         ] }),
-        /* @__PURE__ */ jsx4("pre", { children: stringifyData(result ?? args) })
+        /* @__PURE__ */ jsx5("pre", { children: stringifyData(result ?? args) })
       ]
     }
   );
 }
 function AssistantWorkReasoningGroup({ children }) {
   return /* @__PURE__ */ jsxs4("section", { className: "aaui-primitives-work-detail-group", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-work-detail-group__label", children: "Reasoning" }),
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-work-detail-group__label", children: "Reasoning" }),
     children
   ] });
 }
@@ -1394,8 +1902,99 @@ function AssistantWorkToolGroup({
 }) {
   const count = Math.max(0, endIndex - startIndex + 1);
   return /* @__PURE__ */ jsxs4("section", { className: "aaui-primitives-work-detail-group", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-work-detail-group__label", children: count === 1 ? "Tool call" : `${count} tool calls` }),
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-work-detail-group__label", children: count === 1 ? "Tool call" : `${count} tool calls` }),
     children
+  ] });
+}
+function AssistantWorkStepPager({ active }) {
+  const parts = useAuiState((state) => state.message.parts);
+  const steps = useMemo4(
+    () => buildAssistantWorkSteps(parts),
+    [parts]
+  );
+  const latestActiveIndex = findLastIndex(steps, (step) => step.active);
+  const latestIndex = latestActiveIndex >= 0 ? latestActiveIndex : Math.max(0, steps.length - 1);
+  const [selectedIndex, setSelectedIndex] = useState2(latestIndex);
+  const [followLatest, setFollowLatest] = useState2(true);
+  const selectedStep = steps[selectedIndex] ?? steps[latestIndex];
+  const displayIndex = selectedStep ? steps.findIndex((step) => step.id === selectedStep.id) : -1;
+  const currentIndex = displayIndex >= 0 ? displayIndex : latestIndex;
+  const canGoPrevious = currentIndex > 0;
+  const canGoNext = currentIndex >= 0 && currentIndex < steps.length - 1;
+  useEffect4(() => {
+    if (steps.length === 0) {
+      setSelectedIndex(0);
+      setFollowLatest(true);
+      return;
+    }
+    setSelectedIndex((current) => {
+      if (followLatest || current >= steps.length) {
+        return latestIndex;
+      }
+      return current;
+    });
+  }, [followLatest, latestIndex, steps.length]);
+  useEffect4(() => {
+    if (active) {
+      setFollowLatest(true);
+    }
+  }, [active]);
+  if (!selectedStep) {
+    return null;
+  }
+  const goToStep = (nextIndex) => {
+    const boundedIndex = Math.min(Math.max(0, nextIndex), steps.length - 1);
+    setSelectedIndex(boundedIndex);
+    setFollowLatest(boundedIndex === steps.length - 1);
+  };
+  return /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-work-stepper", children: [
+    /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-work-stepper__header", children: [
+      /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-work-stepper__title", children: [
+        /* @__PURE__ */ jsx5("span", { children: selectedStep.title }),
+        selectedStep.statusLabel ? /* @__PURE__ */ jsx5("span", { children: selectedStep.statusLabel }) : null
+      ] }),
+      /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-work-stepper__controls", children: [
+        /* @__PURE__ */ jsxs4("span", { className: "aaui-primitives-work-stepper__count", children: [
+          currentIndex + 1,
+          " / ",
+          steps.length
+        ] }),
+        /* @__PURE__ */ jsx5(
+          "button",
+          {
+            type: "button",
+            className: "aaui-primitives-icon-button aaui-primitives-work-stepper__button",
+            "aria-label": "Previous work step",
+            title: "Previous work step",
+            disabled: !canGoPrevious,
+            onClick: () => goToStep(currentIndex - 1),
+            children: /* @__PURE__ */ jsx5(Icon, { name: "arrow-left" })
+          }
+        ),
+        /* @__PURE__ */ jsx5(
+          "button",
+          {
+            type: "button",
+            className: "aaui-primitives-icon-button aaui-primitives-work-stepper__button",
+            "aria-label": "Next work step",
+            title: "Next work step",
+            disabled: !canGoNext,
+            onClick: () => goToStep(currentIndex + 1),
+            children: /* @__PURE__ */ jsx5(Icon, { name: "arrow-right" })
+          }
+        )
+      ] })
+    ] }),
+    /* @__PURE__ */ jsx5(
+      "section",
+      {
+        className: "aaui-primitives-work-detail aaui-primitives-work-detail--single",
+        "data-active": selectedStep.active ? "true" : "false",
+        "data-error": selectedStep.error ? "true" : "false",
+        "data-kind": selectedStep.kind,
+        children: selectedStep.kind === "tool" ? /* @__PURE__ */ jsx5("pre", { children: selectedStep.content }) : /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-reasoning-text", children: selectedStep.content })
+      }
+    )
   ] });
 }
 function NullPart() {
@@ -1414,7 +2013,7 @@ function AssistantReasoningGroup({
     endIndex,
     type: "reasoning"
   });
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     AssistantDisclosure,
     {
       kind: "reasoning",
@@ -1438,7 +2037,7 @@ function AssistantToolGroup({
     endIndex,
     type: "tool-call"
   });
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     AssistantDisclosure,
     {
       kind: "tool",
@@ -1508,7 +2107,7 @@ function AssistantMessageParts({
       ReasoningGroup: AssistantReasoningGroup
     };
   }, [mode]);
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     MessagePrimitive.Parts,
     {
       components,
@@ -1517,16 +2116,41 @@ function AssistantMessageParts({
   );
 }
 function AssistantWorkSummary() {
+  const { tool_display_mode } = useAssistantAgent();
   const parts = useAuiState((state) => state.message.parts);
   const messageStatus = useAuiState((state) => state.message.status);
   const hasWork = parts.some(isAssistantWorkPart);
   const active = isAssistantDisclosureStatusActive(messageStatus) || parts.some(isAssistantWorkPartActive);
-  const durationMs = useAssistantWorkDuration({ active, hasWork });
+  const durationMs = useAssistantWorkDuration({
+    active,
+    hasWork: hasWork && tool_display_mode !== "hidden"
+  });
   const label = getAssistantWorkLabel({ active, durationMs });
   if (!hasWork) {
     return null;
   }
-  return /* @__PURE__ */ jsx4(
+  if (tool_display_mode === "hidden") {
+    return /* @__PURE__ */ jsxs4(
+      "div",
+      {
+        className: "aaui-primitives-hidden-progress",
+        "data-active": active ? "true" : "false",
+        role: "status",
+        "aria-live": "polite",
+        children: [
+          /* @__PURE__ */ jsx5(
+            "span",
+            {
+              className: "aaui-primitives-hidden-progress__dot",
+              "aria-hidden": "true"
+            }
+          ),
+          /* @__PURE__ */ jsx5("span", { children: getAssistantHiddenProgressLabel(parts, active) })
+        ]
+      }
+    );
+  }
+  return /* @__PURE__ */ jsx5(
     AssistantDisclosure,
     {
       kind: "reasoning",
@@ -1535,155 +2159,82 @@ function AssistantWorkSummary() {
       showIcon: false,
       className: "aaui-primitives-work-summary",
       contentClassName: "aaui-primitives-work-summary__content",
-      children: /* @__PURE__ */ jsx4(AssistantMessageParts, { mode: "work" })
+      children: /* @__PURE__ */ jsx5(AssistantWorkStepPager, { active })
     }
   );
 }
 function UserActionBar() {
-  return /* @__PURE__ */ jsxs4(
+  return /* @__PURE__ */ jsx5(
     ActionBarPrimitive.Root,
     {
       className: "aaui-primitives-action-bar aaui-primitives-action-bar--user",
       autohide: "not-last",
       autohideFloat: "single-branch",
-      children: [
-        /* @__PURE__ */ jsx4(
-          ActionBarPrimitive.Copy,
-          {
-            className: "aaui-primitives-icon-button",
-            title: "Copy message",
-            "aria-label": "Copy message",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "copy" })
-          }
-        ),
-        /* @__PURE__ */ jsx4(
-          ActionBarPrimitive.Edit,
-          {
-            className: "aaui-primitives-icon-button",
-            title: "Edit message",
-            "aria-label": "Edit message",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "edit" })
-          }
-        )
-      ]
+      children: /* @__PURE__ */ jsx5(
+        ActionBarPrimitive.Copy,
+        {
+          className: "aaui-primitives-icon-button",
+          title: "Copy message",
+          "aria-label": "Copy message",
+          children: /* @__PURE__ */ jsx5(Icon, { name: "copy" })
+        }
+      )
     }
   );
 }
 function AssistantActionBar() {
-  return /* @__PURE__ */ jsxs4(
+  return /* @__PURE__ */ jsx5(
     ActionBarPrimitive.Root,
     {
       className: "aaui-primitives-action-bar",
       autohide: "not-last",
       autohideFloat: "single-branch",
-      children: [
-        /* @__PURE__ */ jsx4(
-          ActionBarPrimitive.Copy,
-          {
-            className: "aaui-primitives-icon-button",
-            copiedDuration: 1400,
-            title: "Copy message",
-            "aria-label": "Copy message",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "copy" })
-          }
-        ),
-        /* @__PURE__ */ jsx4(
-          ActionBarPrimitive.Reload,
-          {
-            className: "aaui-primitives-icon-button",
-            title: "Retry response",
-            "aria-label": "Retry response",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "refresh" })
-          }
-        )
-      ]
+      children: /* @__PURE__ */ jsx5(
+        ActionBarPrimitive.Copy,
+        {
+          className: "aaui-primitives-icon-button",
+          copiedDuration: 1400,
+          title: "Copy message",
+          "aria-label": "Copy message",
+          children: /* @__PURE__ */ jsx5(Icon, { name: "copy" })
+        }
+      )
     }
   );
 }
-function BranchPicker() {
-  return /* @__PURE__ */ jsxs4(
-    BranchPickerPrimitive.Root,
-    {
-      className: "aaui-primitives-branch-picker",
-      hideWhenSingleBranch: true,
-      children: [
-        /* @__PURE__ */ jsx4(
-          BranchPickerPrimitive.Previous,
-          {
-            className: "aaui-primitives-icon-button",
-            title: "Previous branch",
-            "aria-label": "Previous branch",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "arrow-left" })
-          }
-        ),
-        /* @__PURE__ */ jsxs4("span", { className: "aaui-primitives-branch-picker__label", children: [
-          /* @__PURE__ */ jsx4(BranchPickerPrimitive.Number, {}),
-          " / ",
-          /* @__PURE__ */ jsx4(BranchPickerPrimitive.Count, {})
-        ] }),
-        /* @__PURE__ */ jsx4(
-          BranchPickerPrimitive.Next,
-          {
-            className: "aaui-primitives-icon-button",
-            title: "Next branch",
-            "aria-label": "Next branch",
-            children: /* @__PURE__ */ jsx4(Icon, { name: "arrow-right" })
-          }
-        )
-      ]
-    }
-  );
+function QuoteBlock({ text }) {
+  return /* @__PURE__ */ jsxs4("blockquote", { className: "aaui-primitives-quote", children: [
+    /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-quote__icon", "aria-hidden": "true", children: /* @__PURE__ */ jsx5(Icon, { name: "quote" }) }),
+    /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-quote__text", children: text })
+  ] });
 }
 function AssistantMessage() {
   return /* @__PURE__ */ jsxs4(MessagePrimitive.Root, { className: "aaui-primitives-message aaui-primitives-message--assistant", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-message__avatar", "aria-hidden": "true", children: /* @__PURE__ */ jsx4(Icon, { name: "spark" }) }),
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-message__avatar", "aria-hidden": "true", children: /* @__PURE__ */ jsx5(Icon, { name: "spark" }) }),
     /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__body", children: [
       /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__content", children: [
-        /* @__PURE__ */ jsx4(AssistantWorkSummary, {}),
-        /* @__PURE__ */ jsx4(AssistantMessageParts, { mode: "answer" })
+        /* @__PURE__ */ jsx5(AssistantWorkSummary, {}),
+        /* @__PURE__ */ jsx5(AssistantMessageParts, { mode: "answer" })
       ] }),
-      /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__footer", children: [
-        /* @__PURE__ */ jsx4(AssistantActionBar, {}),
-        /* @__PURE__ */ jsx4(BranchPicker, {})
-      ] })
+      /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-message__footer", children: /* @__PURE__ */ jsx5(AssistantActionBar, {}) })
     ] })
   ] });
 }
 function UserMessage() {
-  return /* @__PURE__ */ jsx4(MessagePrimitive.Root, { className: "aaui-primitives-message aaui-primitives-message--user", children: /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__body", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-message__content", children: /* @__PURE__ */ jsx4(AssistantMessageParts, {}) }),
-    /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__footer", children: [
-      /* @__PURE__ */ jsx4(UserActionBar, {}),
-      /* @__PURE__ */ jsx4(BranchPicker, {})
-    ] })
-  ] }) });
-}
-function EditComposer() {
-  return /* @__PURE__ */ jsx4(MessagePrimitive.Root, { className: "aaui-primitives-message aaui-primitives-message--user aaui-primitives-message--editing", children: /* @__PURE__ */ jsxs4(ComposerPrimitive.Root, { className: "aaui-primitives-edit-composer", children: [
-    /* @__PURE__ */ jsx4(
-      ComposerPrimitive.Input,
-      {
-        className: "aaui-primitives-edit-composer__input",
-        rows: 2,
-        autoFocus: true
-      }
-    ),
-    /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-edit-composer__actions", children: [
-      /* @__PURE__ */ jsx4(ComposerPrimitive.Cancel, { className: "aaui-primitives-button aaui-primitives-button--secondary", children: "Cancel" }),
-      /* @__PURE__ */ jsx4(ComposerPrimitive.Send, { className: "aaui-primitives-button aaui-primitives-button--primary", children: "Save" })
-    ] })
+  return /* @__PURE__ */ jsx5(MessagePrimitive.Root, { className: "aaui-primitives-message aaui-primitives-message--user", children: /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__body", children: [
+    /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-message__content", children: [
+      /* @__PURE__ */ jsx5(MessagePrimitive.Quote, { children: (quote) => /* @__PURE__ */ jsx5(QuoteBlock, { ...quote }) }),
+      /* @__PURE__ */ jsx5(AssistantMessageParts, {})
+    ] }),
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-message__footer", children: /* @__PURE__ */ jsx5(UserActionBar, {}) })
   ] }) });
 }
 function ThreadMessage() {
   const role = useAuiState((state) => state.message.role);
-  const isEditing = useAuiState((state) => state.message.composer.isEditing);
-  if (isEditing) {
-    return /* @__PURE__ */ jsx4(EditComposer, {});
-  }
   if (role === "user") {
-    return /* @__PURE__ */ jsx4(UserMessage, {});
+    return /* @__PURE__ */ jsx5(UserMessage, {});
   }
-  return /* @__PURE__ */ jsx4(AssistantMessage, {});
+  return /* @__PURE__ */ jsx5(AssistantMessage, {});
 }
 function GlobalUiMessages() {
   const uiMessages = useLangGraphUIMessages();
@@ -1694,9 +2245,9 @@ function GlobalUiMessages() {
   if (globalMessages.length === 0) {
     return null;
   }
-  return /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-global-ui", children: globalMessages.map((message) => {
+  return /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-global-ui", children: globalMessages.map((message) => {
     const Renderer = renderers[message.name];
-    return /* @__PURE__ */ jsx4("section", { className: "aaui-primitives-global-ui__item", children: Renderer ? /* @__PURE__ */ jsx4(
+    return /* @__PURE__ */ jsx5("section", { className: "aaui-primitives-global-ui__item", children: Renderer ? /* @__PURE__ */ jsx5(
       Renderer,
       {
         type: message.name,
@@ -1704,7 +2255,7 @@ function GlobalUiMessages() {
         metadata: message.metadata,
         message_id: message.metadata?.message_id
       }
-    ) : /* @__PURE__ */ jsx4("pre", { children: stringifyData(message.props) }) }, message.id);
+    ) : /* @__PURE__ */ jsx5("pre", { children: stringifyData(message.props) }) }, message.id);
   }) });
 }
 function InterruptActions() {
@@ -1716,10 +2267,10 @@ function InterruptActions() {
   }
   return /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-interrupt", children: [
     /* @__PURE__ */ jsxs4("div", { children: [
-      /* @__PURE__ */ jsx4("strong", { children: "Action required" }),
-      /* @__PURE__ */ jsx4("pre", { children: stringifyData(interrupt.value) })
+      /* @__PURE__ */ jsx5("strong", { children: "Action required" }),
+      /* @__PURE__ */ jsx5("pre", { children: stringifyData(interrupt.value) })
     ] }),
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-interrupt__actions", children: interrupt_actions.map((action) => /* @__PURE__ */ jsx4(
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-interrupt__actions", children: interrupt_actions.map((action) => /* @__PURE__ */ jsx5(
       "button",
       {
         type: "button",
@@ -1737,7 +2288,7 @@ function ContextPreview() {
   const { resolve_current_page_context } = useAssistantAgent();
   const [preview, setPreview] = useState2("{}");
   return /* @__PURE__ */ jsxs4("details", { className: "aaui-primitives-context-preview", children: [
-    /* @__PURE__ */ jsx4(
+    /* @__PURE__ */ jsx5(
       "summary",
       {
         onClick: () => {
@@ -1748,57 +2299,121 @@ function ContextPreview() {
         children: "Page context"
       }
     ),
-    /* @__PURE__ */ jsx4("pre", { children: preview })
+    /* @__PURE__ */ jsx5("pre", { children: preview })
   ] });
 }
-function AssistantComposer() {
-  return /* @__PURE__ */ jsxs4(ComposerPrimitive.Root, { className: "aaui-primitives-composer", children: [
-    /* @__PURE__ */ jsx4(
-      ComposerPrimitive.Input,
+function ComposerQuotePreview() {
+  return /* @__PURE__ */ jsxs4(ComposerPrimitive.Quote, { className: "aaui-primitives-composer-quote", children: [
+    /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-composer-quote__icon", "aria-hidden": "true", children: /* @__PURE__ */ jsx5(Icon, { name: "quote" }) }),
+    /* @__PURE__ */ jsx5(ComposerPrimitive.QuoteText, { className: "aaui-primitives-composer-quote__text" }),
+    /* @__PURE__ */ jsx5(
+      ComposerPrimitive.QuoteDismiss,
       {
-        className: "aaui-primitives-composer__input",
-        placeholder: "Ask anything about this workspace...",
-        rows: 1,
-        autoFocus: true
+        className: "aaui-primitives-composer-quote__dismiss",
+        title: "Dismiss quote",
+        "aria-label": "Dismiss quote",
+        children: /* @__PURE__ */ jsx5(Icon, { name: "x" })
       }
-    ),
-    /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-composer__actions", children: [
-      /* @__PURE__ */ jsx4(AuiIf, { condition: (state) => state.thread.isRunning, children: /* @__PURE__ */ jsx4(
-        ComposerPrimitive.Cancel,
-        {
-          className: "aaui-primitives-composer__button aaui-primitives-composer__button--stop",
-          title: "Stop generating",
-          "aria-label": "Stop generating",
-          children: /* @__PURE__ */ jsx4(Icon, { name: "square" })
-        }
-      ) }),
-      /* @__PURE__ */ jsx4(AuiIf, { condition: (state) => !state.thread.isRunning, children: /* @__PURE__ */ jsx4(
-        ComposerPrimitive.Send,
-        {
-          className: "aaui-primitives-composer__button aaui-primitives-composer__button--send",
-          title: "Send message",
-          "aria-label": "Send message",
-          children: /* @__PURE__ */ jsx4(Icon, { name: "send" })
-        }
-      ) })
-    ] })
+    )
   ] });
+}
+function SelectionToolbar() {
+  return /* @__PURE__ */ jsx5(SelectionToolbarPrimitive.Root, { className: "aaui-primitives-selection-toolbar", children: /* @__PURE__ */ jsxs4(
+    SelectionToolbarPrimitive.Quote,
+    {
+      className: "aaui-primitives-selection-toolbar__button",
+      title: "Quote selected text",
+      "aria-label": "Quote selected text",
+      children: [
+        /* @__PURE__ */ jsx5(Icon, { name: "quote" }),
+        /* @__PURE__ */ jsx5("span", { children: "Quote" })
+      ]
+    }
+  ) });
+}
+function AssistantComposer() {
+  const aui = useAui2();
+  const send = useLangGraphSend();
+  const quote = useAuiState((state) => state.composer.quote);
+  const text = useAuiState((state) => state.composer.text);
+  const runConfig = useAuiState((state) => state.composer.runConfig);
+  const isRunning = useAuiState((state) => state.thread.isRunning);
+  const handleSubmit = (event) => {
+    if (!quote) {
+      return;
+    }
+    event.preventDefault();
+    if (isRunning || !text.trim()) {
+      return;
+    }
+    const message = {
+      type: "human",
+      content: text,
+      additional_kwargs: {
+        metadata: {
+          quote
+        }
+      }
+    };
+    void send([message], { runConfig });
+    aui.thread().composer().setText("");
+    aui.thread().composer().setQuote(void 0);
+  };
+  return /* @__PURE__ */ jsxs4(
+    ComposerPrimitive.Root,
+    {
+      className: "aaui-primitives-composer",
+      onSubmit: handleSubmit,
+      children: [
+        /* @__PURE__ */ jsx5(ComposerQuotePreview, {}),
+        /* @__PURE__ */ jsx5(
+          ComposerPrimitive.Input,
+          {
+            className: "aaui-primitives-composer__input",
+            placeholder: "Ask anything about this workspace...",
+            rows: 1,
+            autoFocus: true
+          }
+        ),
+        /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-composer__actions", children: [
+          /* @__PURE__ */ jsx5(AuiIf, { condition: (state) => state.thread.isRunning, children: /* @__PURE__ */ jsx5(
+            ComposerPrimitive.Cancel,
+            {
+              className: "aaui-primitives-composer__button aaui-primitives-composer__button--stop",
+              title: "Stop generating",
+              "aria-label": "Stop generating",
+              children: /* @__PURE__ */ jsx5(Icon, { name: "square" })
+            }
+          ) }),
+          /* @__PURE__ */ jsx5(AuiIf, { condition: (state) => !state.thread.isRunning, children: /* @__PURE__ */ jsx5(
+            ComposerPrimitive.Send,
+            {
+              className: "aaui-primitives-composer__button aaui-primitives-composer__button--send",
+              title: "Send message",
+              "aria-label": "Send message",
+              children: /* @__PURE__ */ jsx5(Icon, { name: "send" })
+            }
+          ) })
+        ] })
+      ]
+    }
+  );
 }
 function ThreadWelcome({ title }) {
   return /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-welcome", children: [
-    /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-welcome__mark", "aria-hidden": "true", children: /* @__PURE__ */ jsx4(Icon, { name: "spark" }) }),
-    /* @__PURE__ */ jsx4("h1", { children: title }),
-    /* @__PURE__ */ jsx4("p", { children: "Ask a question about the current page, selected records, or business data." })
+    /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-welcome__mark", "aria-hidden": "true", children: /* @__PURE__ */ jsx5(Icon, { name: "spark" }) }),
+    /* @__PURE__ */ jsx5("h1", { children: title }),
+    /* @__PURE__ */ jsx5("p", { children: "Ask a question about the current page, selected records, or business data." })
   ] });
 }
 function ThreadScrollToBottom() {
-  return /* @__PURE__ */ jsx4(
+  return /* @__PURE__ */ jsx5(
     ThreadPrimitive.ScrollToBottom,
     {
       className: "aaui-primitives-scroll-button",
       title: "Scroll to bottom",
       "aria-label": "Scroll to bottom",
-      children: /* @__PURE__ */ jsx4(Icon, { name: "arrow-down" })
+      children: /* @__PURE__ */ jsx5(Icon, { name: "arrow-down" })
     }
   );
 }
@@ -1808,18 +2423,21 @@ function shortThreadId(threadId) {
   }
   return threadId.length > 8 ? threadId.slice(0, 8) : threadId;
 }
-function AssistantThreadListItem() {
+function AssistantThreadListItem({
+  show_thread_ids
+}) {
   const threadId = useAuiState(
     (state) => state.threadListItem.externalId ?? state.threadListItem.remoteId
   );
-  return /* @__PURE__ */ jsx4(ThreadListItemPrimitive.Root, { className: "aaui-primitives-thread-item", children: /* @__PURE__ */ jsxs4(ThreadListItemPrimitive.Trigger, { className: "aaui-primitives-thread-item__trigger", children: [
-    /* @__PURE__ */ jsx4("span", { className: "aaui-primitives-thread-item__title", children: /* @__PURE__ */ jsx4(ThreadListItemPrimitive.Title, { fallback: "New thread" }) }),
-    threadId ? /* @__PURE__ */ jsx4("span", { className: "aaui-primitives-thread-item__meta", children: shortThreadId(threadId) }) : null
+  return /* @__PURE__ */ jsx5(ThreadListItemPrimitive.Root, { className: "aaui-primitives-thread-item", children: /* @__PURE__ */ jsxs4(ThreadListItemPrimitive.Trigger, { className: "aaui-primitives-thread-item__trigger", children: [
+    /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-thread-item__title", children: /* @__PURE__ */ jsx5(ThreadListItemPrimitive.Title, { fallback: "New thread" }) }),
+    show_thread_ids && threadId ? /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-thread-item__meta", children: shortThreadId(threadId) }) : null
   ] }) });
 }
 function AssistantThreadHistory({
   collapsed,
-  onCollapsedChange
+  onCollapsedChange,
+  show_thread_ids
 }) {
   const aui = useAui2();
   const isLoading = useAuiState((state) => state.threads.isLoading);
@@ -1843,7 +2461,7 @@ function AssistantThreadHistory({
       "data-collapsed": collapsed,
       children: [
         /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-history__header", children: [
-          collapsed ? /* @__PURE__ */ jsx4(
+          collapsed ? /* @__PURE__ */ jsx5(
             "span",
             {
               className: "aaui-primitives-history__collapsed-label",
@@ -1851,11 +2469,11 @@ function AssistantThreadHistory({
               children: "Threads"
             }
           ) : /* @__PURE__ */ jsxs4("div", { children: [
-            /* @__PURE__ */ jsx4("span", { children: "Threads" }),
-            /* @__PURE__ */ jsx4("strong", { children: isLoading ? "Loading" : `${threadCount} recent` })
+            /* @__PURE__ */ jsx5("span", { children: "Threads" }),
+            /* @__PURE__ */ jsx5("strong", { children: isLoading ? "Loading" : `${threadCount} recent` })
           ] }),
           /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-history__actions", children: [
-            !collapsed ? /* @__PURE__ */ jsx4(
+            !collapsed ? /* @__PURE__ */ jsx5(
               "button",
               {
                 type: "button",
@@ -1863,10 +2481,10 @@ function AssistantThreadHistory({
                 title: "Refresh threads",
                 "aria-label": "Refresh threads",
                 onClick: () => void aui.threads().reload(),
-                children: /* @__PURE__ */ jsx4(Icon, { name: "refresh" })
+                children: /* @__PURE__ */ jsx5(Icon, { name: "refresh" })
               }
             ) : null,
-            /* @__PURE__ */ jsx4(
+            /* @__PURE__ */ jsx5(
               "button",
               {
                 type: "button",
@@ -1875,14 +2493,14 @@ function AssistantThreadHistory({
                 "aria-label": collapsed ? "Show threads" : "Hide threads",
                 "aria-expanded": !collapsed,
                 onClick: () => onCollapsedChange(!collapsed),
-                children: /* @__PURE__ */ jsx4(Icon, { name: collapsed ? "arrow-right" : "arrow-left" })
+                children: /* @__PURE__ */ jsx5(Icon, { name: collapsed ? "arrow-right" : "arrow-left" })
               }
             )
           ] })
         ] }),
         !collapsed ? /* @__PURE__ */ jsxs4(ThreadListPrimitive.Root, { className: "aaui-primitives-thread-list", children: [
-          /* @__PURE__ */ jsx4(ThreadListPrimitive.Items, { children: () => /* @__PURE__ */ jsx4(AssistantThreadListItem, {}) }),
-          !isLoading && threadCount === 0 ? /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-thread-list__empty", children: "No previous threads" }) : null
+          /* @__PURE__ */ jsx5(ThreadListPrimitive.Items, { children: () => /* @__PURE__ */ jsx5(AssistantThreadListItem, { show_thread_ids }) }),
+          !isLoading && threadCount === 0 ? /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-thread-list__empty", children: "No previous threads" }) : null
         ] }) : null
       ]
     }
@@ -1891,6 +2509,7 @@ function AssistantThreadHistory({
 function AssistantAgentThread({
   title = "Assistant",
   show_thread_actions = true,
+  show_thread_ids = true,
   show_context_preview = false
 }) {
   const [isHistoryCollapsed, setIsHistoryCollapsed] = useState2(false);
@@ -1908,16 +2527,16 @@ function AssistantAgentThread({
   return /* @__PURE__ */ jsxs4("section", { className: "aaui-primitives-root", children: [
     /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-topbar", children: [
       /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-topbar__title", children: [
-        /* @__PURE__ */ jsx4("span", { className: "aaui-primitives-topbar__eyebrow", children: "AI assistant" }),
-        /* @__PURE__ */ jsx4("strong", { children: title }),
-        threadId ? /* @__PURE__ */ jsxs4("span", { children: [
+        /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-topbar__eyebrow", children: "AI assistant" }),
+        /* @__PURE__ */ jsx5("strong", { children: title }),
+        show_thread_ids && threadId ? /* @__PURE__ */ jsxs4("span", { children: [
           "Thread ",
           threadId
         ] }) : null
       ] }),
       /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-topbar__actions", children: [
-        /* @__PURE__ */ jsx4("span", { className: "aaui-primitives-status", "data-running": isRunning, children: statusLabel }),
-        show_thread_actions ? /* @__PURE__ */ jsx4(
+        /* @__PURE__ */ jsx5("span", { className: "aaui-primitives-status", "data-running": isRunning, children: statusLabel }),
+        show_thread_actions ? /* @__PURE__ */ jsx5(
           ThreadListPrimitive.New,
           {
             className: "aaui-primitives-button aaui-primitives-button--secondary",
@@ -1931,38 +2550,42 @@ function AssistantAgentThread({
       {
         className: show_thread_actions && isHistoryCollapsed ? "aaui-primitives-main aaui-primitives-main--history-collapsed" : show_thread_actions ? "aaui-primitives-main" : "aaui-primitives-main aaui-primitives-main--no-history",
         children: [
-          show_thread_actions ? /* @__PURE__ */ jsx4(
+          show_thread_actions ? /* @__PURE__ */ jsx5(
             AssistantThreadHistory,
             {
               collapsed: isHistoryCollapsed,
-              onCollapsedChange: setIsHistoryCollapsed
+              onCollapsedChange: setIsHistoryCollapsed,
+              show_thread_ids
             }
           ) : null,
-          /* @__PURE__ */ jsx4(ThreadPrimitive.Root, { className: "aaui-primitives-thread", children: /* @__PURE__ */ jsx4(
-            ThreadPrimitive.Viewport,
-            {
-              className: "aaui-primitives-viewport",
-              turnAnchor: "top",
-              autoScroll: true,
-              scrollToBottomOnRunStart: true,
-              scrollToBottomOnInitialize: true,
-              scrollToBottomOnThreadSwitch: true,
-              children: /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-thread-shell", children: [
-                /* @__PURE__ */ jsx4(AuiIf, { condition: (state) => state.thread.isEmpty, children: /* @__PURE__ */ jsx4(ThreadWelcome, { title }) }),
-                /* @__PURE__ */ jsx4("div", { className: "aaui-primitives-message-list", children: /* @__PURE__ */ jsx4(ThreadPrimitive.Messages, { children: () => /* @__PURE__ */ jsx4(ThreadMessage, {}) }) }),
-                /* @__PURE__ */ jsx4(GlobalUiMessages, {}),
-                /* @__PURE__ */ jsxs4(ThreadPrimitive.ViewportFooter, { className: "aaui-primitives-viewport-footer", children: [
-                  /* @__PURE__ */ jsx4(ThreadScrollToBottom, {}),
-                  /* @__PURE__ */ jsx4(AssistantComposer, {})
+          /* @__PURE__ */ jsxs4(ThreadPrimitive.Root, { className: "aaui-primitives-thread", children: [
+            /* @__PURE__ */ jsx5(
+              ThreadPrimitive.Viewport,
+              {
+                className: "aaui-primitives-viewport",
+                turnAnchor: "top",
+                autoScroll: true,
+                scrollToBottomOnRunStart: true,
+                scrollToBottomOnInitialize: true,
+                scrollToBottomOnThreadSwitch: true,
+                children: /* @__PURE__ */ jsxs4("div", { className: "aaui-primitives-thread-shell", children: [
+                  /* @__PURE__ */ jsx5(AuiIf, { condition: (state) => state.thread.isEmpty, children: /* @__PURE__ */ jsx5(ThreadWelcome, { title }) }),
+                  /* @__PURE__ */ jsx5("div", { className: "aaui-primitives-message-list", children: /* @__PURE__ */ jsx5(ThreadPrimitive.Messages, { children: () => /* @__PURE__ */ jsx5(ThreadMessage, {}) }) }),
+                  /* @__PURE__ */ jsx5(GlobalUiMessages, {}),
+                  /* @__PURE__ */ jsxs4(ThreadPrimitive.ViewportFooter, { className: "aaui-primitives-viewport-footer", children: [
+                    /* @__PURE__ */ jsx5(ThreadScrollToBottom, {}),
+                    /* @__PURE__ */ jsx5(AssistantComposer, {})
+                  ] })
                 ] })
-              ] })
-            }
-          ) })
+              }
+            ),
+            /* @__PURE__ */ jsx5(SelectionToolbar, {})
+          ] })
         ]
       }
     ),
-    /* @__PURE__ */ jsx4(InterruptActions, {}),
-    show_context_preview ? /* @__PURE__ */ jsx4(ContextPreview, {}) : null
+    /* @__PURE__ */ jsx5(InterruptActions, {}),
+    show_context_preview ? /* @__PURE__ */ jsx5(ContextPreview, {}) : null
   ] });
 }
 
@@ -1974,7 +2597,7 @@ import {
   useLangGraphUIMessages as useLangGraphUIMessages2
 } from "@assistant-ui/react-langgraph";
 import { useMemo as useMemo5, useState as useState3 } from "react";
-import { Fragment as Fragment2, jsx as jsx5, jsxs as jsxs5 } from "react/jsx-runtime";
+import { Fragment as Fragment2, jsx as jsx6, jsxs as jsxs5 } from "react/jsx-runtime";
 function stringifyData2(value) {
   if (typeof value === "string") {
     return value;
@@ -2007,14 +2630,17 @@ function getLastOperationalPartIndex(message) {
 }
 function MessagePartView({
   part,
-  isAssistantMessage,
+  isAssistantMessage: isAssistantMessage2,
   isLatestOperationalPart,
   isLatestMessage,
   messageActive
 }) {
-  const { renderers } = useAssistantAgent();
+  const { renderers, tool_display_mode } = useAssistantAgent();
   if (part.type === "reasoning") {
-    return /* @__PURE__ */ jsx5(
+    if (tool_display_mode === "hidden") {
+      return null;
+    }
+    return /* @__PURE__ */ jsx6(
       AssistantDisclosure,
       {
         kind: "reasoning",
@@ -2028,19 +2654,31 @@ function MessagePartView({
     );
   }
   if (part.type === "text") {
-    if (!isAssistantMessage) {
-      return /* @__PURE__ */ jsx5("p", { className: "aaui-message__text", children: part.text });
+    if (!isAssistantMessage2) {
+      return /* @__PURE__ */ jsx6("p", { className: "aaui-message__text", children: part.text });
     }
     const parts = splitAssistantThoughtBlocks(part.text);
     const lastThoughtIndex = findLastIndex2(
       parts,
       (item) => item.type === "thought"
     );
-    if (parts.length === 1 && parts[0]?.type === "text") {
-      return /* @__PURE__ */ jsx5("p", { className: "aaui-message__text", children: parts[0].text });
+    if (tool_display_mode === "hidden") {
+      return /* @__PURE__ */ jsx6(Fragment2, { children: parts.map(
+        (item, index) => item.type === "text" && item.text.trim() ? /* @__PURE__ */ jsx6(
+          AssistantMarkdownText,
+          {
+            className: "aaui-message__markdown",
+            children: item.text
+          },
+          `text-${index}`
+        ) : null
+      ) });
     }
-    return /* @__PURE__ */ jsx5(Fragment2, { children: parts.map(
-      (item, index) => item.type === "thought" ? /* @__PURE__ */ jsx5(
+    if (parts.length === 1 && parts[0]?.type === "text") {
+      return /* @__PURE__ */ jsx6(AssistantMarkdownText, { className: "aaui-message__markdown", children: parts[0].text });
+    }
+    return /* @__PURE__ */ jsx6(Fragment2, { children: parts.map(
+      (item, index) => item.type === "thought" ? /* @__PURE__ */ jsx6(
         AssistantDisclosure,
         {
           kind: "reasoning",
@@ -2052,18 +2690,28 @@ function MessagePartView({
           children: item.text
         },
         `thought-${index}`
-      ) : /* @__PURE__ */ jsx5("p", { className: "aaui-message__text", children: item.text }, `text-${index}`)
+      ) : /* @__PURE__ */ jsx6(
+        AssistantMarkdownText,
+        {
+          className: "aaui-message__markdown",
+          children: item.text
+        },
+        `text-${index}`
+      )
     ) });
   }
   if (part.type === "data") {
     const Renderer = renderers[part.name];
     if (Renderer) {
-      return /* @__PURE__ */ jsx5(Renderer, { type: part.name, data: part.data });
+      return /* @__PURE__ */ jsx6(Renderer, { type: part.name, data: part.data });
     }
-    return /* @__PURE__ */ jsx5("pre", { className: "aaui-message__data", children: stringifyData2(part.data) });
+    return /* @__PURE__ */ jsx6("pre", { className: "aaui-message__data", children: stringifyData2(part.data) });
   }
   if (part.type === "tool-call") {
-    return /* @__PURE__ */ jsx5(
+    if (tool_display_mode === "hidden") {
+      return null;
+    }
+    return /* @__PURE__ */ jsx6(
       AssistantDisclosure,
       {
         kind: "tool",
@@ -2073,18 +2721,18 @@ function MessagePartView({
         highlighted: isLatestMessage && isLatestOperationalPart || Boolean(part.isError),
         defaultOpen: Boolean(part.isError),
         className: "aaui-tool-call",
-        children: /* @__PURE__ */ jsx5("pre", { children: stringifyData2(part.result ?? part.args) })
+        children: /* @__PURE__ */ jsx6("pre", { children: stringifyData2(part.result ?? part.args) })
       }
     );
   }
   if (part.type === "source") {
-    return /* @__PURE__ */ jsx5("a", { className: "aaui-source", href: part.url, target: "_blank", rel: "noreferrer", children: part.title ?? part.url });
+    return /* @__PURE__ */ jsx6("a", { className: "aaui-source", href: part.url, target: "_blank", rel: "noreferrer", children: part.title ?? part.url });
   }
   if (part.type === "image") {
-    return /* @__PURE__ */ jsx5("img", { className: "aaui-image", src: part.image, alt: part.filename ?? "" });
+    return /* @__PURE__ */ jsx6("img", { className: "aaui-image", src: part.image, alt: part.filename ?? "" });
   }
   if (part.type === "file") {
-    return /* @__PURE__ */ jsx5("div", { className: "aaui-file", children: part.filename ?? part.mimeType });
+    return /* @__PURE__ */ jsx6("div", { className: "aaui-file", children: part.filename ?? part.mimeType });
   }
   return null;
 }
@@ -2094,19 +2742,45 @@ function MessageView({
 }) {
   const lastOperationalPartIndex = getLastOperationalPartIndex(message);
   const messageActive = isAssistantDisclosureStatusActive(message.status);
+  const { tool_display_mode } = useAssistantAgent();
+  const showHiddenProgress = message.role === "assistant" && tool_display_mode === "hidden" && lastOperationalPartIndex >= 0;
   return /* @__PURE__ */ jsxs5("article", { className: `aaui-message aaui-message--${message.role}`, children: [
-    /* @__PURE__ */ jsx5("div", { className: "aaui-message__role", children: message.role === "assistant" ? "Assistant" : "You" }),
-    /* @__PURE__ */ jsx5("div", { className: "aaui-message__content", children: message.content.map((part, index) => /* @__PURE__ */ jsx5(
-      MessagePartView,
-      {
-        part,
-        isAssistantMessage: message.role === "assistant",
-        isLatestOperationalPart: index === lastOperationalPartIndex,
-        isLatestMessage,
-        messageActive
-      },
-      `${part.type}-${index}`
-    )) })
+    /* @__PURE__ */ jsx6("div", { className: "aaui-message__role", children: message.role === "assistant" ? "Assistant" : "You" }),
+    /* @__PURE__ */ jsxs5("div", { className: "aaui-message__content", children: [
+      showHiddenProgress ? /* @__PURE__ */ jsxs5(
+        "div",
+        {
+          className: "aaui-primitives-hidden-progress",
+          "data-active": messageActive ? "true" : "false",
+          role: "status",
+          "aria-live": "polite",
+          children: [
+            /* @__PURE__ */ jsx6(
+              "span",
+              {
+                className: "aaui-primitives-hidden-progress__dot",
+                "aria-hidden": "true"
+              }
+            ),
+            /* @__PURE__ */ jsx6("span", { children: getAssistantHiddenProgressLabel(
+              message.content,
+              messageActive
+            ) })
+          ]
+        }
+      ) : null,
+      message.content.map((part, index) => /* @__PURE__ */ jsx6(
+        MessagePartView,
+        {
+          part,
+          isAssistantMessage: message.role === "assistant",
+          isLatestOperationalPart: index === lastOperationalPartIndex,
+          isLatestMessage,
+          messageActive
+        },
+        `${part.type}-${index}`
+      ))
+    ] })
   ] });
 }
 function GlobalUiMessages2() {
@@ -2118,9 +2792,9 @@ function GlobalUiMessages2() {
   if (globalMessages.length === 0) {
     return null;
   }
-  return /* @__PURE__ */ jsx5("div", { className: "aaui-global-ui", children: globalMessages.map((message) => {
+  return /* @__PURE__ */ jsx6("div", { className: "aaui-global-ui", children: globalMessages.map((message) => {
     const Renderer = renderers[message.name];
-    return /* @__PURE__ */ jsx5("section", { className: "aaui-global-ui__item", children: Renderer ? /* @__PURE__ */ jsx5(
+    return /* @__PURE__ */ jsx6("section", { className: "aaui-global-ui__item", children: Renderer ? /* @__PURE__ */ jsx6(
       Renderer,
       {
         type: message.name,
@@ -2128,7 +2802,7 @@ function GlobalUiMessages2() {
         metadata: message.metadata,
         message_id: message.metadata?.message_id
       }
-    ) : /* @__PURE__ */ jsx5("pre", { children: stringifyData2(message.props) }) }, message.id);
+    ) : /* @__PURE__ */ jsx6("pre", { children: stringifyData2(message.props) }) }, message.id);
   }) });
 }
 function Composer() {
@@ -2145,7 +2819,7 @@ function Composer() {
     void send([{ type: "human", content: trimmed }], {});
   };
   return /* @__PURE__ */ jsxs5("form", { className: "aaui-composer", onSubmit: handleSubmit, children: [
-    /* @__PURE__ */ jsx5(
+    /* @__PURE__ */ jsx6(
       "textarea",
       {
         value: content,
@@ -2160,7 +2834,7 @@ function Composer() {
         rows: 1
       }
     ),
-    /* @__PURE__ */ jsx5("button", { type: "submit", disabled: !content.trim() || isRunning, children: "Send" })
+    /* @__PURE__ */ jsx6("button", { type: "submit", disabled: !content.trim() || isRunning, children: "Send" })
   ] });
 }
 function InterruptActions2() {
@@ -2172,10 +2846,10 @@ function InterruptActions2() {
   }
   return /* @__PURE__ */ jsxs5("div", { className: "aaui-interrupt", children: [
     /* @__PURE__ */ jsxs5("div", { children: [
-      /* @__PURE__ */ jsx5("strong", { children: "Action required" }),
-      /* @__PURE__ */ jsx5("pre", { children: stringifyData2(interrupt.value) })
+      /* @__PURE__ */ jsx6("strong", { children: "Action required" }),
+      /* @__PURE__ */ jsx6("pre", { children: stringifyData2(interrupt.value) })
     ] }),
-    /* @__PURE__ */ jsx5("div", { className: "aaui-interrupt__actions", children: interrupt_actions.map((action) => /* @__PURE__ */ jsx5(
+    /* @__PURE__ */ jsx6("div", { className: "aaui-interrupt__actions", children: interrupt_actions.map((action) => /* @__PURE__ */ jsx6(
       "button",
       {
         type: "button",
@@ -2192,7 +2866,7 @@ function ContextPreview2() {
   const { resolve_current_page_context } = useAssistantAgent();
   const [preview, setPreview] = useState3("{}");
   return /* @__PURE__ */ jsxs5("details", { className: "aaui-context-preview", children: [
-    /* @__PURE__ */ jsx5(
+    /* @__PURE__ */ jsx6(
       "summary",
       {
         onClick: () => {
@@ -2203,12 +2877,13 @@ function ContextPreview2() {
         children: "Page context"
       }
     ),
-    /* @__PURE__ */ jsx5("pre", { children: preview })
+    /* @__PURE__ */ jsx6("pre", { children: preview })
   ] });
 }
 function AssistantAgentWidget({
   title = "Assistant",
   show_thread_actions = true,
+  show_thread_ids = true,
   show_context_preview = false
 }) {
   const aui = useAui3();
@@ -2227,16 +2902,16 @@ function AssistantAgentWidget({
   return /* @__PURE__ */ jsxs5("section", { className: "aaui-root", children: [
     /* @__PURE__ */ jsxs5("header", { className: "aaui-header", children: [
       /* @__PURE__ */ jsxs5("div", { children: [
-        /* @__PURE__ */ jsx5("span", { className: "aaui-eyebrow", children: "assistant-ui runtime" }),
-        /* @__PURE__ */ jsx5("h2", { children: title }),
-        threadId ? /* @__PURE__ */ jsxs5("p", { children: [
+        /* @__PURE__ */ jsx6("span", { className: "aaui-eyebrow", children: "assistant-ui runtime" }),
+        /* @__PURE__ */ jsx6("h2", { children: title }),
+        show_thread_ids && threadId ? /* @__PURE__ */ jsxs5("p", { children: [
           "Thread ",
           threadId
         ] }) : null
       ] }),
       /* @__PURE__ */ jsxs5("div", { className: "aaui-header__actions", children: [
-        /* @__PURE__ */ jsx5("span", { className: "aaui-status", children: statusLabel }),
-        show_thread_actions ? /* @__PURE__ */ jsx5(
+        /* @__PURE__ */ jsx6("span", { className: "aaui-status", children: statusLabel }),
+        show_thread_actions ? /* @__PURE__ */ jsx6(
           "button",
           {
             type: "button",
@@ -2247,7 +2922,7 @@ function AssistantAgentWidget({
       ] })
     ] }),
     /* @__PURE__ */ jsxs5("div", { className: "aaui-thread", children: [
-      messages.length === 0 ? /* @__PURE__ */ jsx5("div", { className: "aaui-empty", children: "Start a conversation with the agent." }) : messages.map((message, index) => /* @__PURE__ */ jsx5(
+      messages.length === 0 ? /* @__PURE__ */ jsx6("div", { className: "aaui-empty", children: "Start a conversation with the agent." }) : messages.map((message, index) => /* @__PURE__ */ jsx6(
         MessageView,
         {
           message,
@@ -2255,11 +2930,11 @@ function AssistantAgentWidget({
         },
         message.id
       )),
-      /* @__PURE__ */ jsx5(GlobalUiMessages2, {})
+      /* @__PURE__ */ jsx6(GlobalUiMessages2, {})
     ] }),
-    /* @__PURE__ */ jsx5(InterruptActions2, {}),
-    show_context_preview ? /* @__PURE__ */ jsx5(ContextPreview2, {}) : null,
-    /* @__PURE__ */ jsx5(Composer, {})
+    /* @__PURE__ */ jsx6(InterruptActions2, {}),
+    show_context_preview ? /* @__PURE__ */ jsx6(ContextPreview2, {}) : null,
+    /* @__PURE__ */ jsx6(Composer, {})
   ] });
 }
 export {

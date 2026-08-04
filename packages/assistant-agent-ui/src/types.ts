@@ -8,7 +8,10 @@ import type {
 import type { ReactNode, ComponentType } from "react";
 
 export type AssistantAgentHeaders = Record<string, string>;
-export type AssistantAgentRunContext = Record<string, unknown>;
+export type AssistantAgentToolDisplayMode = "raw" | "summary" | "hidden";
+export type AssistantAgentRunContext = Record<string, unknown> & {
+  tool_display_mode?: AssistantAgentToolDisplayMode;
+};
 export type AssistantAgentPageContext = Record<string, unknown>;
 
 export type AssistantAgentDomContextOptions =
@@ -72,6 +75,7 @@ export interface AssistantAgentProviderProps {
 export interface AssistantAgentContextValue {
   deployment_url: string;
   assistant_id: string;
+  tool_display_mode: AssistantAgentToolDisplayMode;
   run_context?: AssistantAgentRunContext;
   run_config?: Config;
   renderers: AssistantAgentRendererRegistry;

@@ -160,7 +160,10 @@ import { jsx } from "react/jsx-runtime";
 var AgentContext = createContext(null);
 var TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
 function normalizeToolDisplayMode(value) {
-  return value === "raw" ? "raw" : "summary";
+  if (value === "raw" || value === "summary" || value === "hidden") {
+    return value;
+  }
+  return "summary";
 }
 async function mergeHeaders(requestHeaders, baseHeaders, resolvedHeaders) {
   const headers = new Headers(requestHeaders);
@@ -406,6 +409,12 @@ function ToolResult({ message }) {
   if (message.type !== "tool") {
     return null;
   }
+  if (tool_display_mode === "hidden") {
+    return /* @__PURE__ */ jsxs("div", { className: "da-hidden-progress", role: "status", "aria-live": "polite", children: [
+      /* @__PURE__ */ jsx2("span", { className: "da-hidden-progress__dot", "aria-hidden": "true" }),
+      /* @__PURE__ */ jsx2("span", { children: getToolOutputSummary(message) ?? SUMMARY_UNAVAILABLE })
+    ] });
+  }
   if (tool_display_mode === "summary") {
     return /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: /* @__PURE__ */ jsxs("div", { className: "da-tool-card da-tool-card--summary", children: [
       /* @__PURE__ */ jsxs("div", { className: "da-tool-card__row", children: [
@@ -434,14 +443,19 @@ function ToolResult({ message }) {
 }
 function AgentMessage({ message }) {
   const { interrupt, tool_display_mode, ui } = useAgent();
-  const content = message.type === "tool" && tool_display_mode === "summary" ? "" : extractTextContent(message);
+  const protectedMode = tool_display_mode === "summary" || tool_display_mode === "hidden";
+  const content = message.type === "tool" && protectedMode ? "" : extractTextContent(message);
   const toolCalls = getToolCalls(message);
+  const latestToolCall = toolCalls[toolCalls.length - 1];
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
   return /* @__PURE__ */ jsxs("article", { className: `da-message da-message--${message.type}`, children: [
     /* @__PURE__ */ jsx2("header", { className: "da-message__header", children: /* @__PURE__ */ jsx2("span", { className: "da-message__role", children: message.type === "human" ? "You" : message.type === "ai" ? "Agent" : message.type === "tool" ? "Tool" : message.type }) }),
     content ? /* @__PURE__ */ jsx2("div", { className: "da-message__body", children: content }) : null,
     message.type === "tool" ? /* @__PURE__ */ jsx2(ToolResult, { message }) : null,
-    toolCalls.length > 0 ? /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ jsxs(
+    toolCalls.length > 0 ? tool_display_mode === "hidden" ? /* @__PURE__ */ jsxs("div", { className: "da-hidden-progress", role: "status", "aria-live": "polite", children: [
+      /* @__PURE__ */ jsx2("span", { className: "da-hidden-progress__dot", "aria-hidden": "true" }),
+      /* @__PURE__ */ jsx2("span", { children: latestToolCall?.input_summary ?? SUMMARY_UNAVAILABLE })
+    ] }) : /* @__PURE__ */ jsx2("div", { className: "da-tool-list", children: toolCalls.map((toolCall) => /* @__PURE__ */ jsxs(
       "div",
       {
         className: `da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`,
@@ -623,6 +637,16 @@ function AgentToolDisplayModeToggle() {
     return null;
   }
   return /* @__PURE__ */ jsxs4("div", { className: "da-segmented-control", role: "group", "aria-label": "Tool display mode", children: [
+    /* @__PURE__ */ jsx5(
+      "button",
+      {
+        type: "button",
+        className: tool_display_mode === "hidden" ? "is-active" : "",
+        "aria-pressed": tool_display_mode === "hidden",
+        onClick: () => set_tool_display_mode("hidden"),
+        children: "Hidden"
+      }
+    ),
     /* @__PURE__ */ jsx5(
       "button",
       {

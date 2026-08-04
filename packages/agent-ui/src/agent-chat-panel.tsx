@@ -29,6 +29,15 @@ function ToolResult({ message }: { message: Message }) {
     return null;
   }
 
+  if (tool_display_mode === "hidden") {
+    return (
+      <div className="da-hidden-progress" role="status" aria-live="polite">
+        <span className="da-hidden-progress__dot" aria-hidden="true" />
+        <span>{getToolOutputSummary(message) ?? SUMMARY_UNAVAILABLE}</span>
+      </div>
+    );
+  }
+
   if (tool_display_mode === "summary") {
     return (
       <div className="da-tool-list">
@@ -73,8 +82,10 @@ function ToolResult({ message }: { message: Message }) {
 
 function AgentMessage({ message }: { message: Message }) {
   const { interrupt, tool_display_mode, ui } = useAgent();
-  const content = message.type === "tool" && tool_display_mode === "summary" ? "" : extractTextContent(message);
+  const protectedMode = tool_display_mode === "summary" || tool_display_mode === "hidden";
+  const content = message.type === "tool" && protectedMode ? "" : extractTextContent(message);
   const toolCalls = getToolCalls(message);
+  const latestToolCall = toolCalls[toolCalls.length - 1];
   const messageUi = ui.filter((item) => item.metadata?.message_id === message.id);
 
   return (
@@ -96,23 +107,30 @@ function AgentMessage({ message }: { message: Message }) {
       {message.type === "tool" ? <ToolResult message={message} /> : null}
 
       {toolCalls.length > 0 ? (
-        <div className="da-tool-list">
-          {toolCalls.map((toolCall) => (
-            <div
-              key={toolCall.id}
-              className={`da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`}
-            >
-              <div className="da-tool-card__name">
-                {tool_display_mode === "summary" ? "Working" : toolCall.name}
+        tool_display_mode === "hidden" ? (
+          <div className="da-hidden-progress" role="status" aria-live="polite">
+            <span className="da-hidden-progress__dot" aria-hidden="true" />
+            <span>{latestToolCall?.input_summary ?? SUMMARY_UNAVAILABLE}</span>
+          </div>
+        ) : (
+          <div className="da-tool-list">
+            {toolCalls.map((toolCall) => (
+              <div
+                key={toolCall.id}
+                className={`da-tool-card${tool_display_mode === "summary" ? " da-tool-card--summary" : ""}`}
+              >
+                <div className="da-tool-card__name">
+                  {tool_display_mode === "summary" ? "Working" : toolCall.name}
+                </div>
+                {tool_display_mode === "summary" ? (
+                  <div className="da-tool-summary">{toolCall.input_summary ?? SUMMARY_UNAVAILABLE}</div>
+                ) : (
+                  <pre className="da-tool-card__args">{JSON.stringify(toolCall.args, null, 2)}</pre>
+                )}
               </div>
-              {tool_display_mode === "summary" ? (
-                <div className="da-tool-summary">{toolCall.input_summary ?? SUMMARY_UNAVAILABLE}</div>
-              ) : (
-                <pre className="da-tool-card__args">{JSON.stringify(toolCall.args, null, 2)}</pre>
-              )}
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )
       ) : null}
 
       {messageUi.length > 0 ? (

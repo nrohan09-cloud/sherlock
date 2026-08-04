@@ -3,9 +3,9 @@
 import {
   ActionBarPrimitive,
   AuiIf,
-  BranchPickerPrimitive,
   ComposerPrimitive,
   MessagePrimitive,
+  SelectionToolbarPrimitive,
   ThreadListItemPrimitive,
   ThreadListPrimitive,
   ThreadPrimitive,
@@ -15,6 +15,7 @@ import {
   type DataMessagePartProps,
   type FileMessagePartProps,
   type ImageMessagePartProps,
+  type QuoteInfo,
   type MessagePartStatus,
   type ReasoningMessagePartProps,
   type SourceMessagePartProps,
@@ -26,10 +27,13 @@ import {
   useLangGraphInterruptState,
   useLangGraphSend,
   useLangGraphUIMessages,
+  type LangChainMessage,
 } from "@assistant-ui/react-langgraph";
-import type { PropsWithChildren } from "react";
+import type { FormEvent, PropsWithChildren } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useAssistantAgent } from "./assistant-agent-context";
+import { AssistantMarkdownText } from "./assistant-markdown";
+import { getAssistantHiddenProgressLabel } from "./hidden-progress";
 import {
   AssistantDisclosure,
   isAssistantDisclosureStatusActive,
@@ -39,6 +43,7 @@ import { splitAssistantThoughtBlocks } from "./thought-blocks";
 export interface AssistantAgentThreadProps {
   title?: string;
   show_thread_actions?: boolean;
+  show_thread_ids?: boolean;
   show_context_preview?: boolean;
 }
 
@@ -48,11 +53,12 @@ type IconName =
   | "arrow-right"
   | "check"
   | "copy"
-  | "edit"
+  | "quote"
   | "refresh"
   | "send"
   | "spark"
-  | "square";
+  | "square"
+  | "x";
 
 function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string[]> = {
@@ -61,11 +67,12 @@ function Icon({ name }: { name: IconName }) {
     "arrow-right": ["M5 12h14", "M12 5l7 7-7 7"],
     check: ["M20 6 9 17l-5-5"],
     copy: ["M8 8h11v11H8z", "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"],
-    edit: ["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"],
+    quote: ["M3 21c3 0 6-2 6-7V5H3v8h4c0 3-1 5-4 6v2Z", "M14 21c3 0 6-2 6-7V5h-6v8h4c0 3-1 5-4 6v2Z"],
     refresh: ["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"],
     send: ["M22 2 11 13", "M22 2 15 22l-4-9-9-4Z"],
     spark: ["M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7Z", "M19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7Z"],
     square: ["M6 6h12v12H6z"],
+    x: ["M18 6 6 18", "M6 6l12 12"],
   };
 
   return (
@@ -90,6 +97,16 @@ type AssistantAgentMessagePart = {
   type: string;
   text?: string;
   status?: MessagePartStatus | ToolCallMessagePartStatus;
+};
+
+type AssistantWorkStep = {
+  id: string;
+  kind: "reasoning" | "tool";
+  title: string;
+  statusLabel?: string;
+  active: boolean;
+  error: boolean;
+  content: string;
 };
 
 function stringifyData(value: unknown): string {
@@ -253,6 +270,89 @@ function findLastIndex<T>(
   return -1;
 }
 
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value;
+    }
+  }
+
+  return undefined;
+}
+
+function buildAssistantWorkSteps(
+  parts: readonly AssistantAgentMessagePart[],
+): AssistantWorkStep[] {
+  const steps: AssistantWorkStep[] = [];
+
+  parts.forEach((part, partIndex) => {
+    const record = part as AssistantAgentMessagePart & Record<string, unknown>;
+    const active = isAssistantDisclosureStatusActive(part.status);
+
+    if (part.type === "reasoning") {
+      const content = typeof part.text === "string" ? part.text.trim() : "";
+
+      if (content) {
+        steps.push({
+          id: `reasoning-${partIndex}`,
+          kind: "reasoning",
+          title: "Reasoning",
+          statusLabel: active ? "Streaming" : undefined,
+          active,
+          error: false,
+          content,
+        });
+      }
+
+      return;
+    }
+
+    if (part.type === "tool-call") {
+      const isError = Boolean(record.isError ?? record.is_error);
+
+      steps.push({
+        id: `tool-${partIndex}`,
+        kind: "tool",
+        title:
+          firstString(record.toolName, record.tool_name, record.name) ??
+          "Tool call",
+        statusLabel: isError ? "Error" : active ? "Running" : undefined,
+        active,
+        error: isError,
+        content: stringifyData(record.result ?? record.args),
+      });
+
+      return;
+    }
+
+    if (part.type === "text" && part.text) {
+      splitAssistantThoughtBlocks(part.text).forEach((thoughtPart, thoughtIndex) => {
+        if (thoughtPart.type !== "thought") {
+          return;
+        }
+
+        const content = thoughtPart.text.trim();
+
+        if (!content) {
+          return;
+        }
+
+        steps.push({
+          id: `text-${partIndex}-thought-${thoughtIndex}`,
+          kind: "reasoning",
+          title: "Reasoning",
+          statusLabel: active ? "Streaming" : undefined,
+          active,
+          error: false,
+          content,
+        });
+      });
+    }
+  });
+
+  return steps;
+}
+
 function usePartGroupDisclosureState({
   startIndex,
   endIndex,
@@ -294,7 +394,11 @@ function AssistantTextPart({ text, status }: TextMessagePartProps) {
   }
 
   if (parts.length === 1 && parts[0]?.type === "text") {
-    return <div className="aaui-primitives-text">{parts[0].text}</div>;
+    return (
+      <AssistantMarkdownText className="aaui-primitives-markdown">
+        {parts[0].text}
+      </AssistantMarkdownText>
+    );
   }
 
   return (
@@ -321,9 +425,12 @@ function AssistantTextPart({ text, status }: TextMessagePartProps) {
             {part.text}
           </AssistantDisclosure>
         ) : (
-          <div key={`text-${index}`} className="aaui-primitives-text">
+          <AssistantMarkdownText
+            key={`text-${index}`}
+            className="aaui-primitives-markdown"
+          >
             {part.text}
-          </div>
+          </AssistantMarkdownText>
         ),
       )}
     </>
@@ -348,9 +455,12 @@ function AssistantAnswerTextPart({ text }: TextMessagePartProps) {
   return (
     <>
       {textParts.map((part, index) => (
-        <div key={`answer-text-${index}`} className="aaui-primitives-text">
+        <AssistantMarkdownText
+          key={`answer-text-${index}`}
+          className="aaui-primitives-markdown"
+        >
           {part}
-        </div>
+        </AssistantMarkdownText>
       ))}
     </>
   );
@@ -479,6 +589,108 @@ function AssistantWorkToolGroup({
       </div>
       {children}
     </section>
+  );
+}
+
+function AssistantWorkStepPager({ active }: { active: boolean }) {
+  const parts = useAuiState((state) => state.message.parts);
+  const steps = useMemo(
+    () => buildAssistantWorkSteps(parts as readonly AssistantAgentMessagePart[]),
+    [parts],
+  );
+  const latestActiveIndex = findLastIndex(steps, (step) => step.active);
+  const latestIndex =
+    latestActiveIndex >= 0 ? latestActiveIndex : Math.max(0, steps.length - 1);
+  const [selectedIndex, setSelectedIndex] = useState(latestIndex);
+  const [followLatest, setFollowLatest] = useState(true);
+  const selectedStep = steps[selectedIndex] ?? steps[latestIndex];
+  const displayIndex = selectedStep
+    ? steps.findIndex((step) => step.id === selectedStep.id)
+    : -1;
+  const currentIndex = displayIndex >= 0 ? displayIndex : latestIndex;
+  const canGoPrevious = currentIndex > 0;
+  const canGoNext = currentIndex >= 0 && currentIndex < steps.length - 1;
+
+  useEffect(() => {
+    if (steps.length === 0) {
+      setSelectedIndex(0);
+      setFollowLatest(true);
+      return;
+    }
+
+    setSelectedIndex((current) => {
+      if (followLatest || current >= steps.length) {
+        return latestIndex;
+      }
+
+      return current;
+    });
+  }, [followLatest, latestIndex, steps.length]);
+
+  useEffect(() => {
+    if (active) {
+      setFollowLatest(true);
+    }
+  }, [active]);
+
+  if (!selectedStep) {
+    return null;
+  }
+
+  const goToStep = (nextIndex: number) => {
+    const boundedIndex = Math.min(Math.max(0, nextIndex), steps.length - 1);
+    setSelectedIndex(boundedIndex);
+    setFollowLatest(boundedIndex === steps.length - 1);
+  };
+
+  return (
+    <div className="aaui-primitives-work-stepper">
+      <div className="aaui-primitives-work-stepper__header">
+        <div className="aaui-primitives-work-stepper__title">
+          <span>{selectedStep.title}</span>
+          {selectedStep.statusLabel ? <span>{selectedStep.statusLabel}</span> : null}
+        </div>
+        <div className="aaui-primitives-work-stepper__controls">
+          <span className="aaui-primitives-work-stepper__count">
+            {currentIndex + 1} / {steps.length}
+          </span>
+          <button
+            type="button"
+            className="aaui-primitives-icon-button aaui-primitives-work-stepper__button"
+            aria-label="Previous work step"
+            title="Previous work step"
+            disabled={!canGoPrevious}
+            onClick={() => goToStep(currentIndex - 1)}
+          >
+            <Icon name="arrow-left" />
+          </button>
+          <button
+            type="button"
+            className="aaui-primitives-icon-button aaui-primitives-work-stepper__button"
+            aria-label="Next work step"
+            title="Next work step"
+            disabled={!canGoNext}
+            onClick={() => goToStep(currentIndex + 1)}
+          >
+            <Icon name="arrow-right" />
+          </button>
+        </div>
+      </div>
+      <section
+        className="aaui-primitives-work-detail aaui-primitives-work-detail--single"
+        data-active={selectedStep.active ? "true" : "false"}
+        data-error={selectedStep.error ? "true" : "false"}
+        data-kind={selectedStep.kind}
+      >
+        {selectedStep.kind === "tool" ? (
+          <pre>{selectedStep.content}</pre>
+        ) : (
+          <div className="aaui-primitives-reasoning-text">
+            {selectedStep.content}
+          </div>
+        )}
+      </section>
+    </div>
   );
 }
 
@@ -612,17 +824,38 @@ function AssistantMessageParts({
 }
 
 function AssistantWorkSummary() {
+  const { tool_display_mode } = useAssistantAgent();
   const parts = useAuiState((state) => state.message.parts);
   const messageStatus = useAuiState((state) => state.message.status);
   const hasWork = parts.some(isAssistantWorkPart);
   const active =
     isAssistantDisclosureStatusActive(messageStatus) ||
     parts.some(isAssistantWorkPartActive);
-  const durationMs = useAssistantWorkDuration({ active, hasWork });
+  const durationMs = useAssistantWorkDuration({
+    active,
+    hasWork: hasWork && tool_display_mode !== "hidden",
+  });
   const label = getAssistantWorkLabel({ active, durationMs });
 
   if (!hasWork) {
     return null;
+  }
+
+  if (tool_display_mode === "hidden") {
+    return (
+      <div
+        className="aaui-primitives-hidden-progress"
+        data-active={active ? "true" : "false"}
+        role="status"
+        aria-live="polite"
+      >
+        <span
+          className="aaui-primitives-hidden-progress__dot"
+          aria-hidden="true"
+        />
+        <span>{getAssistantHiddenProgressLabel(parts, active)}</span>
+      </div>
+    );
   }
 
   return (
@@ -634,7 +867,7 @@ function AssistantWorkSummary() {
       className="aaui-primitives-work-summary"
       contentClassName="aaui-primitives-work-summary__content"
     >
-      <AssistantMessageParts mode="work" />
+      <AssistantWorkStepPager active={active} />
     </AssistantDisclosure>
   );
 }
@@ -653,13 +886,6 @@ function UserActionBar() {
       >
         <Icon name="copy" />
       </ActionBarPrimitive.Copy>
-      <ActionBarPrimitive.Edit
-        className="aaui-primitives-icon-button"
-        title="Edit message"
-        aria-label="Edit message"
-      >
-        <Icon name="edit" />
-      </ActionBarPrimitive.Edit>
     </ActionBarPrimitive.Root>
   );
 }
@@ -679,41 +905,18 @@ function AssistantActionBar() {
       >
         <Icon name="copy" />
       </ActionBarPrimitive.Copy>
-      <ActionBarPrimitive.Reload
-        className="aaui-primitives-icon-button"
-        title="Retry response"
-        aria-label="Retry response"
-      >
-        <Icon name="refresh" />
-      </ActionBarPrimitive.Reload>
     </ActionBarPrimitive.Root>
   );
 }
 
-function BranchPicker() {
+function QuoteBlock({ text }: QuoteInfo) {
   return (
-    <BranchPickerPrimitive.Root
-      className="aaui-primitives-branch-picker"
-      hideWhenSingleBranch
-    >
-      <BranchPickerPrimitive.Previous
-        className="aaui-primitives-icon-button"
-        title="Previous branch"
-        aria-label="Previous branch"
-      >
-        <Icon name="arrow-left" />
-      </BranchPickerPrimitive.Previous>
-      <span className="aaui-primitives-branch-picker__label">
-        <BranchPickerPrimitive.Number /> / <BranchPickerPrimitive.Count />
+    <blockquote className="aaui-primitives-quote">
+      <span className="aaui-primitives-quote__icon" aria-hidden="true">
+        <Icon name="quote" />
       </span>
-      <BranchPickerPrimitive.Next
-        className="aaui-primitives-icon-button"
-        title="Next branch"
-        aria-label="Next branch"
-      >
-        <Icon name="arrow-right" />
-      </BranchPickerPrimitive.Next>
-    </BranchPickerPrimitive.Root>
+      <span className="aaui-primitives-quote__text">{text}</span>
+    </blockquote>
   );
 }
 
@@ -730,7 +933,6 @@ function AssistantMessage() {
         </div>
         <div className="aaui-primitives-message__footer">
           <AssistantActionBar />
-          <BranchPicker />
         </div>
       </div>
     </MessagePrimitive.Root>
@@ -742,46 +944,21 @@ function UserMessage() {
     <MessagePrimitive.Root className="aaui-primitives-message aaui-primitives-message--user">
       <div className="aaui-primitives-message__body">
         <div className="aaui-primitives-message__content">
+          <MessagePrimitive.Quote>
+            {(quote) => <QuoteBlock {...quote} />}
+          </MessagePrimitive.Quote>
           <AssistantMessageParts />
         </div>
         <div className="aaui-primitives-message__footer">
           <UserActionBar />
-          <BranchPicker />
         </div>
       </div>
     </MessagePrimitive.Root>
   );
 }
 
-function EditComposer() {
-  return (
-    <MessagePrimitive.Root className="aaui-primitives-message aaui-primitives-message--user aaui-primitives-message--editing">
-      <ComposerPrimitive.Root className="aaui-primitives-edit-composer">
-        <ComposerPrimitive.Input
-          className="aaui-primitives-edit-composer__input"
-          rows={2}
-          autoFocus
-        />
-        <div className="aaui-primitives-edit-composer__actions">
-          <ComposerPrimitive.Cancel className="aaui-primitives-button aaui-primitives-button--secondary">
-            Cancel
-          </ComposerPrimitive.Cancel>
-          <ComposerPrimitive.Send className="aaui-primitives-button aaui-primitives-button--primary">
-            Save
-          </ComposerPrimitive.Send>
-        </div>
-      </ComposerPrimitive.Root>
-    </MessagePrimitive.Root>
-  );
-}
-
 function ThreadMessage() {
   const role = useAuiState((state) => state.message.role);
-  const isEditing = useAuiState((state) => state.message.composer.isEditing);
-
-  if (isEditing) {
-    return <EditComposer />;
-  }
 
   if (role === "user") {
     return <UserMessage />;
@@ -880,9 +1057,79 @@ function ContextPreview() {
   );
 }
 
-function AssistantComposer() {
+function ComposerQuotePreview() {
   return (
-    <ComposerPrimitive.Root className="aaui-primitives-composer">
+    <ComposerPrimitive.Quote className="aaui-primitives-composer-quote">
+      <span className="aaui-primitives-composer-quote__icon" aria-hidden="true">
+        <Icon name="quote" />
+      </span>
+      <ComposerPrimitive.QuoteText className="aaui-primitives-composer-quote__text" />
+      <ComposerPrimitive.QuoteDismiss
+        className="aaui-primitives-composer-quote__dismiss"
+        title="Dismiss quote"
+        aria-label="Dismiss quote"
+      >
+        <Icon name="x" />
+      </ComposerPrimitive.QuoteDismiss>
+    </ComposerPrimitive.Quote>
+  );
+}
+
+function SelectionToolbar() {
+  return (
+    <SelectionToolbarPrimitive.Root className="aaui-primitives-selection-toolbar">
+      <SelectionToolbarPrimitive.Quote
+        className="aaui-primitives-selection-toolbar__button"
+        title="Quote selected text"
+        aria-label="Quote selected text"
+      >
+        <Icon name="quote" />
+        <span>Quote</span>
+      </SelectionToolbarPrimitive.Quote>
+    </SelectionToolbarPrimitive.Root>
+  );
+}
+
+function AssistantComposer() {
+  const aui = useAui();
+  const send = useLangGraphSend();
+  const quote = useAuiState((state) => state.composer.quote);
+  const text = useAuiState((state) => state.composer.text);
+  const runConfig = useAuiState((state) => state.composer.runConfig);
+  const isRunning = useAuiState((state) => state.thread.isRunning);
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    if (!quote) {
+      return;
+    }
+
+    event.preventDefault();
+
+    if (isRunning || !text.trim()) {
+      return;
+    }
+
+    const message = {
+      type: "human",
+      content: text,
+      additional_kwargs: {
+        metadata: {
+          quote,
+        },
+      },
+    } satisfies LangChainMessage;
+
+    void send([message], { runConfig });
+    aui.thread().composer().setText("");
+    aui.thread().composer().setQuote(undefined);
+  };
+
+  return (
+    <ComposerPrimitive.Root
+      className="aaui-primitives-composer"
+      onSubmit={handleSubmit}
+    >
+      <ComposerQuotePreview />
       <ComposerPrimitive.Input
         className="aaui-primitives-composer__input"
         placeholder="Ask anything about this workspace..."
@@ -947,7 +1194,11 @@ function shortThreadId(threadId: string | undefined) {
   return threadId.length > 8 ? threadId.slice(0, 8) : threadId;
 }
 
-function AssistantThreadListItem() {
+function AssistantThreadListItem({
+  show_thread_ids,
+}: {
+  show_thread_ids: boolean;
+}) {
   const threadId = useAuiState(
     (state) => state.threadListItem.externalId ?? state.threadListItem.remoteId,
   );
@@ -958,7 +1209,7 @@ function AssistantThreadListItem() {
         <span className="aaui-primitives-thread-item__title">
           <ThreadListItemPrimitive.Title fallback="New thread" />
         </span>
-        {threadId ? (
+        {show_thread_ids && threadId ? (
           <span className="aaui-primitives-thread-item__meta">
             {shortThreadId(threadId)}
           </span>
@@ -971,9 +1222,11 @@ function AssistantThreadListItem() {
 function AssistantThreadHistory({
   collapsed,
   onCollapsedChange,
+  show_thread_ids,
 }: {
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
+  show_thread_ids: boolean;
 }) {
   const aui = useAui();
   const isLoading = useAuiState((state) => state.threads.isLoading);
@@ -1045,7 +1298,9 @@ function AssistantThreadHistory({
       {!collapsed ? (
         <ThreadListPrimitive.Root className="aaui-primitives-thread-list">
           <ThreadListPrimitive.Items>
-            {() => <AssistantThreadListItem />}
+            {() => (
+              <AssistantThreadListItem show_thread_ids={show_thread_ids} />
+            )}
           </ThreadListPrimitive.Items>
           {!isLoading && threadCount === 0 ? (
             <div className="aaui-primitives-thread-list__empty">
@@ -1061,6 +1316,7 @@ function AssistantThreadHistory({
 export function AssistantAgentThread({
   title = "Assistant",
   show_thread_actions = true,
+  show_thread_ids = true,
   show_context_preview = false,
 }: AssistantAgentThreadProps) {
   const [isHistoryCollapsed, setIsHistoryCollapsed] = useState(false);
@@ -1083,7 +1339,7 @@ export function AssistantAgentThread({
         <div className="aaui-primitives-topbar__title">
           <span className="aaui-primitives-topbar__eyebrow">AI assistant</span>
           <strong>{title}</strong>
-          {threadId ? <span>Thread {threadId}</span> : null}
+          {show_thread_ids && threadId ? <span>Thread {threadId}</span> : null}
         </div>
         <div className="aaui-primitives-topbar__actions">
           <span className="aaui-primitives-status" data-running={isRunning}>
@@ -1112,6 +1368,7 @@ export function AssistantAgentThread({
           <AssistantThreadHistory
             collapsed={isHistoryCollapsed}
             onCollapsedChange={setIsHistoryCollapsed}
+            show_thread_ids={show_thread_ids}
           />
         ) : null}
 
@@ -1141,6 +1398,7 @@ export function AssistantAgentThread({
               </ThreadPrimitive.ViewportFooter>
             </div>
           </ThreadPrimitive.Viewport>
+          <SelectionToolbar />
         </ThreadPrimitive.Root>
       </div>
 

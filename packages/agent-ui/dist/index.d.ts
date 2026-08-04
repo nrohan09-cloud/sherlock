@@ -4,7 +4,7 @@ import { ComponentType, ReactNode } from 'react';
 
 type AgentHeaders = Record<string, string>;
 type AgentRunContext = Record<string, unknown>;
-type ToolDisplayMode = "raw" | "summary";
+type ToolDisplayMode = "raw" | "summary" | "hidden";
 type ResolveAgentHeaders = (input: {
     deployment_url: string;
     assistant_id: string;

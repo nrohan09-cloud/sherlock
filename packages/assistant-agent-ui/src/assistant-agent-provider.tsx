@@ -17,6 +17,7 @@ import {
 } from "react";
 import { AssistantAgentContext } from "./assistant-agent-context";
 import { AssistantAgentChartRenderer } from "./chart-renderer";
+import { reconcileLangGraphStream } from "./langgraph-stream-reconciler";
 import {
   AssistantAgentPageContextRegistryContext,
   buildPageContextInput,
@@ -35,6 +36,7 @@ import type {
   AssistantAgentRequestInput,
   AssistantAgentRunContext,
   AssistantAgentThreadValues,
+  AssistantAgentToolDisplayMode,
   ResolveAssistantAgentHeaders,
 } from "./types";
 
@@ -61,6 +63,7 @@ const BUILT_IN_RENDERERS = {
 const THREAD_LIST_LIMIT = 50;
 const THREAD_METADATA_ARCHIVED_KEY = "aaui_archived";
 const THREAD_METADATA_TITLE_KEY = "title";
+const TOOL_DISPLAY_MODE_HEADER = "x-tool-display-mode";
 
 type LangGraphThreadSummary = {
   thread_id: string;
@@ -70,6 +73,13 @@ type LangGraphThreadSummary = {
 
 function hasKeys(value: Record<string, unknown>): boolean {
   return Object.keys(value).length > 0;
+}
+
+function normalizeToolDisplayMode(value: unknown): AssistantAgentToolDisplayMode {
+  if (value === "raw" || value === "summary" || value === "hidden") {
+    return value;
+  }
+  return value == null ? "raw" : "summary";
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -182,7 +192,7 @@ function getThreadMetadataBase(
   const databaseId = current.run_context?.database_id;
 
   if (typeof databaseId === "string" && databaseId.trim()) {
-    metadata.database_id = databaseId;
+    metadata.database_id = databaseId.trim();
   }
 
   return metadata;
@@ -343,7 +353,12 @@ export function AssistantAgentProvider({
       const resolvedHeaders = await current.resolve_headers?.(
         buildPageContextInput(input),
       );
-      return mergeHeaders(current.headers, resolvedHeaders);
+      return {
+        ...(mergeHeaders(current.headers, resolvedHeaders) ?? {}),
+        [TOOL_DISPLAY_MODE_HEADER]: normalizeToolDisplayMode(
+          current.run_context?.tool_display_mode,
+        ),
+      };
     },
     [],
   );
@@ -408,6 +423,9 @@ export function AssistantAgentProvider({
       });
       const context: AssistantAgentRunContext = {
         ...(current.run_context ?? {}),
+        tool_display_mode: normalizeToolDisplayMode(
+          current.run_context?.tool_display_mode,
+        ),
       };
 
       if (hasKeys(pageContext)) {
@@ -449,7 +467,9 @@ export function AssistantAgentProvider({
         ...(context && { context }),
       } satisfies StreamPayload;
 
-      return client.runs.stream(externalId, current.assistant_id, payload);
+      return reconcileLangGraphStream(
+        client.runs.stream(externalId, current.assistant_id, payload),
+      );
     },
     [createClient, resolveLangGraphContext],
   );
@@ -457,8 +477,11 @@ export function AssistantAgentProvider({
   const threadListAdapter = useMemo<RemoteThreadListAdapter>(
     () => ({
       list: async () => {
+        const current = propsRef.current;
         const client = await createClient(null);
+        const metadata = getThreadMetadataBase(current);
         const threads = (await client.threads.search({
+          ...(hasKeys(metadata) ? { metadata } : {}),
           limit: THREAD_LIST_LIMIT,
           sortBy: "updated_at",
           sortOrder: "desc",
@@ -550,8 +573,11 @@ export function AssistantAgentProvider({
     unstable_allowCancellation: true,
     stream,
     create: async () => {
+      const current = propsRef.current;
       const client = await createClient(null);
-      const thread = await client.threads.create();
+      const thread = await client.threads.create({
+        metadata: getThreadMetadataBase(current),
+      });
       return { externalId: thread.thread_id };
     },
     load: async (threadId, config) => {
@@ -592,6 +618,9 @@ export function AssistantAgentProvider({
     () => ({
       deployment_url,
       assistant_id,
+      tool_display_mode: normalizeToolDisplayMode(
+        run_context?.tool_display_mode,
+      ),
       run_context,
       run_config,
       renderers: mergedRenderers,
@@ -601,6 +630,7 @@ export function AssistantAgentProvider({
     [
       deployment_url,
       assistant_id,
+      run_context?.tool_display_mode,
       run_context,
       run_config,
       mergedRenderers,

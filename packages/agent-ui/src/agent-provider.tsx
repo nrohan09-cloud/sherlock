@@ -31,7 +31,10 @@ type SubmitRuntimeOptions = {
 };
 
 function normalizeToolDisplayMode(value: unknown): ToolDisplayMode {
-  return value === "raw" ? "raw" : "summary";
+  if (value === "raw" || value === "summary" || value === "hidden") {
+    return value;
+  }
+  return "summary";
 }
 
 async function mergeHeaders(

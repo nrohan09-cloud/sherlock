@@ -4,7 +4,10 @@ import { LangChainMessage, UIMessage } from '@assistant-ui/react-langgraph';
 import { ComponentType, ReactNode, DependencyList } from 'react';
 
 type AssistantAgentHeaders = Record<string, string>;
-type AssistantAgentRunContext = Record<string, unknown>;
+type AssistantAgentToolDisplayMode = "raw" | "summary" | "hidden";
+type AssistantAgentRunContext = Record<string, unknown> & {
+    tool_display_mode?: AssistantAgentToolDisplayMode;
+};
 type AssistantAgentPageContext = Record<string, unknown>;
 type AssistantAgentDomContextOptions = false | {
     selectors?: string[];
@@ -48,6 +51,7 @@ interface AssistantAgentProviderProps {
 interface AssistantAgentContextValue {
     deployment_url: string;
     assistant_id: string;
+    tool_display_mode: AssistantAgentToolDisplayMode;
     run_context?: AssistantAgentRunContext;
     run_config?: Config;
     renderers: AssistantAgentRendererRegistry;
@@ -73,9 +77,10 @@ declare function useAssistantAgent(): AssistantAgentContextValue;
 interface AssistantAgentThreadProps {
     title?: string;
     show_thread_actions?: boolean;
+    show_thread_ids?: boolean;
     show_context_preview?: boolean;
 }
-declare function AssistantAgentThread({ title, show_thread_actions, show_context_preview, }: AssistantAgentThreadProps): react_jsx_runtime.JSX.Element;
+declare function AssistantAgentThread({ title, show_thread_actions, show_thread_ids, show_context_preview, }: AssistantAgentThreadProps): react_jsx_runtime.JSX.Element;
 
 type AssistantAgentChartKind = "bar" | "line" | "area" | "pie";
 type AssistantAgentChartValue = string | number | null;
@@ -101,11 +106,12 @@ declare function AssistantAgentChartRenderer({ data }: AssistantAgentRendererPro
 interface AssistantAgentWidgetProps {
     title?: string;
     show_thread_actions?: boolean;
+    show_thread_ids?: boolean;
     show_context_preview?: boolean;
 }
-declare function AssistantAgentWidget({ title, show_thread_actions, show_context_preview, }: AssistantAgentWidgetProps): react_jsx_runtime.JSX.Element;
+declare function AssistantAgentWidget({ title, show_thread_actions, show_thread_ids, show_context_preview, }: AssistantAgentWidgetProps): react_jsx_runtime.JSX.Element;
 
 type AssistantAgentPageContextResolver = () => AssistantAgentPageContext | Promise<AssistantAgentPageContext>;
 declare function useAssistantAgentPageContext(key: string, resolver: AssistantAgentPageContextResolver, _deps?: DependencyList): void;
 
-export { type AssistantAgentChartData, type AssistantAgentChartKind, AssistantAgentChartRenderer, type AssistantAgentChartRow, type AssistantAgentChartSeries, type AssistantAgentChartValue, type AssistantAgentContextValue, type AssistantAgentDomContextOptions, type AssistantAgentHeaders, type AssistantAgentInterruptAction, type AssistantAgentPageContext, AssistantAgentProvider, type AssistantAgentProviderProps, type AssistantAgentRenderer, type AssistantAgentRendererProps, type AssistantAgentRendererRegistry, type AssistantAgentRequestInput, type AssistantAgentRunContext, AssistantAgentThread, type AssistantAgentThreadProps, type AssistantAgentThreadValues, AssistantAgentWidget, type AssistantAgentWidgetProps, type ResolveAssistantAgentHeaders, type ResolveAssistantAgentPageContext, useAssistantAgent, useAssistantAgentPageContext };
+export { type AssistantAgentChartData, type AssistantAgentChartKind, AssistantAgentChartRenderer, type AssistantAgentChartRow, type AssistantAgentChartSeries, type AssistantAgentChartValue, type AssistantAgentContextValue, type AssistantAgentDomContextOptions, type AssistantAgentHeaders, type AssistantAgentInterruptAction, type AssistantAgentPageContext, AssistantAgentProvider, type AssistantAgentProviderProps, type AssistantAgentRenderer, type AssistantAgentRendererProps, type AssistantAgentRendererRegistry, type AssistantAgentRequestInput, type AssistantAgentRunContext, AssistantAgentThread, type AssistantAgentThreadProps, type AssistantAgentThreadValues, type AssistantAgentToolDisplayMode, AssistantAgentWidget, type AssistantAgentWidgetProps, type ResolveAssistantAgentHeaders, type ResolveAssistantAgentPageContext, useAssistantAgent, useAssistantAgentPageContext };

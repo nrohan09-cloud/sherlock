@@ -5,7 +5,7 @@ import type { ReactNode, ComponentType } from "react";
 
 export type AgentHeaders = Record<string, string>;
 export type AgentRunContext = Record<string, unknown>;
-export type ToolDisplayMode = "raw" | "summary";
+export type ToolDisplayMode = "raw" | "summary" | "hidden";
 
 export type ResolveAgentHeaders = (input: {
   deployment_url: string;

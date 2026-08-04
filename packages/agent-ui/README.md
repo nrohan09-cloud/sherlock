@@ -46,7 +46,7 @@ export function AnalystAgent() {
 
 Use `run_context` for runtime values that the agent should receive on each run. Avoid putting these values under `run_config.configurable`; newer LangGraph APIs use `context` for long-lived runtime state.
 
-Set `tool_display_mode="summary"` to show safe, non-technical working-status updates for tool inputs/results, such as brief "Checking..." or "Reviewing..." progress notes. Use `tool_display_mode="raw"` only for trusted users who are allowed to inspect raw tool arguments and outputs. The provider also sends the same value as `context.tool_display_mode`.
+Set `tool_display_mode="hidden"` to show only short, LLM-generated progress lines with no tool cards, arguments, or results. Use `tool_display_mode="summary"` for safe high-level tool cards, or `tool_display_mode="raw"` only for trusted users who may inspect raw tool arguments and outputs. The provider also sends the same value as `context.tool_display_mode`.
 
 ## Composable usage
 

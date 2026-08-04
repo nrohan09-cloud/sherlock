@@ -26,6 +26,7 @@ export type {
   AssistantAgentRequestInput,
   AssistantAgentRunContext,
   AssistantAgentThreadValues,
+  AssistantAgentToolDisplayMode,
   ResolveAssistantAgentHeaders,
   ResolveAssistantAgentPageContext,
 } from "./types";

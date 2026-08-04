@@ -23,6 +23,14 @@ export function AgentToolDisplayModeToggle() {
     <div className="da-segmented-control" role="group" aria-label="Tool display mode">
       <button
         type="button"
+        className={tool_display_mode === "hidden" ? "is-active" : ""}
+        aria-pressed={tool_display_mode === "hidden"}
+        onClick={() => set_tool_display_mode("hidden")}
+      >
+        Hidden
+      </button>
+      <button
+        type="button"
         className={tool_display_mode === "summary" ? "is-active" : ""}
         aria-pressed={tool_display_mode === "summary"}
         onClick={() => set_tool_display_mode("summary")}

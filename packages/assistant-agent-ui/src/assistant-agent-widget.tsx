@@ -9,6 +9,8 @@ import {
 import type { FormEvent } from "react";
 import { useMemo, useState } from "react";
 import { useAssistantAgent } from "./assistant-agent-context";
+import { AssistantMarkdownText } from "./assistant-markdown";
+import { getAssistantHiddenProgressLabel } from "./hidden-progress";
 import {
   AssistantDisclosure,
   isAssistantDisclosureStatusActive,
@@ -18,6 +20,7 @@ import { splitAssistantThoughtBlocks } from "./thought-blocks";
 export interface AssistantAgentWidgetProps {
   title?: string;
   show_thread_actions?: boolean;
+  show_thread_ids?: boolean;
   show_context_preview?: boolean;
 }
 
@@ -80,9 +83,13 @@ function MessagePartView({
   isLatestMessage: boolean;
   messageActive: boolean;
 }) {
-  const { renderers } = useAssistantAgent();
+  const { renderers, tool_display_mode } = useAssistantAgent();
 
   if (part.type === "reasoning") {
+    if (tool_display_mode === "hidden") {
+      return null;
+    }
+
     return (
       <AssistantDisclosure
         kind="reasoning"
@@ -108,8 +115,29 @@ function MessagePartView({
       (item) => item.type === "thought",
     );
 
+    if (tool_display_mode === "hidden") {
+      return (
+        <>
+          {parts.map((item, index) =>
+            item.type === "text" && item.text.trim() ? (
+              <AssistantMarkdownText
+                key={`text-${index}`}
+                className="aaui-message__markdown"
+              >
+                {item.text}
+              </AssistantMarkdownText>
+            ) : null,
+          )}
+        </>
+      );
+    }
+
     if (parts.length === 1 && parts[0]?.type === "text") {
-      return <p className="aaui-message__text">{parts[0].text}</p>;
+      return (
+        <AssistantMarkdownText className="aaui-message__markdown">
+          {parts[0].text}
+        </AssistantMarkdownText>
+      );
     }
 
     return (
@@ -142,9 +170,12 @@ function MessagePartView({
               {item.text}
             </AssistantDisclosure>
           ) : (
-            <p key={`text-${index}`} className="aaui-message__text">
+            <AssistantMarkdownText
+              key={`text-${index}`}
+              className="aaui-message__markdown"
+            >
               {item.text}
-            </p>
+            </AssistantMarkdownText>
           ),
         )}
       </>
@@ -164,6 +195,10 @@ function MessagePartView({
   }
 
   if (part.type === "tool-call") {
+    if (tool_display_mode === "hidden") {
+      return null;
+    }
+
     return (
       <AssistantDisclosure
         kind="tool"
@@ -213,6 +248,11 @@ function MessageView({
 }) {
   const lastOperationalPartIndex = getLastOperationalPartIndex(message);
   const messageActive = isAssistantDisclosureStatusActive(message.status);
+  const { tool_display_mode } = useAssistantAgent();
+  const showHiddenProgress =
+    message.role === "assistant" &&
+    tool_display_mode === "hidden" &&
+    lastOperationalPartIndex >= 0;
 
   return (
     <article className={`aaui-message aaui-message--${message.role}`}>
@@ -220,6 +260,25 @@ function MessageView({
         {message.role === "assistant" ? "Assistant" : "You"}
       </div>
       <div className="aaui-message__content">
+        {showHiddenProgress ? (
+          <div
+            className="aaui-primitives-hidden-progress"
+            data-active={messageActive ? "true" : "false"}
+            role="status"
+            aria-live="polite"
+          >
+            <span
+              className="aaui-primitives-hidden-progress__dot"
+              aria-hidden="true"
+            />
+            <span>
+              {getAssistantHiddenProgressLabel(
+                message.content,
+                messageActive,
+              )}
+            </span>
+          </div>
+        ) : null}
         {message.content.map((part, index) => (
           <MessagePartView
             key={`${part.type}-${index}`}
@@ -365,6 +424,7 @@ function ContextPreview() {
 export function AssistantAgentWidget({
   title = "Assistant",
   show_thread_actions = true,
+  show_thread_ids = true,
   show_context_preview = false,
 }: AssistantAgentWidgetProps) {
   const aui = useAui();
@@ -388,7 +448,7 @@ export function AssistantAgentWidget({
         <div>
           <span className="aaui-eyebrow">assistant-ui runtime</span>
           <h2>{title}</h2>
-          {threadId ? <p>Thread {threadId}</p> : null}
+          {show_thread_ids && threadId ? <p>Thread {threadId}</p> : null}
         </div>
         <div className="aaui-header__actions">
           <span className="aaui-status">{statusLabel}</span>

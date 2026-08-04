@@ -15,7 +15,7 @@ type ExampleConfig = {
   api_key: string;
   bearer_token: string;
   auth_scheme: string;
-  tool_display_mode: "summary" | "raw";
+  tool_display_mode: "hidden" | "summary" | "raw";
 };
 
 type AuthForm = {
@@ -374,10 +374,14 @@ export default function App() {
               onChange={(event) =>
                 setConfig((current) => ({
                   ...current,
-                  tool_display_mode: event.target.value === "raw" ? "raw" : "summary",
+                  tool_display_mode:
+                    event.target.value === "raw" || event.target.value === "hidden"
+                      ? event.target.value
+                      : "summary",
                 }))
               }
             >
+              <option value="hidden">Hidden</option>
               <option value="summary">Summary</option>
               <option value="raw">Raw</option>
             </select>

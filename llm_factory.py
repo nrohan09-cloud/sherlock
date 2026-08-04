@@ -104,6 +104,7 @@ class LLMFactory:
                     model=model,
                     temperature=temperature,
                     api_key=settings.openai_api_key,
+                    use_responses_api=model.startswith("gpt-5.6"),
                     **kwargs
                 )
 

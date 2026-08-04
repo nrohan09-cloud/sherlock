@@ -18,6 +18,7 @@ from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, StoreBackend
 from langgraph.store.postgres import PostgresStore
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.ui import UIMessage, push_ui_message, ui_message_reducer
 from llm_factory import create_llm
 from rls_sql_database import RlsSQLDatabase, scoped_rls_identity
@@ -25,7 +26,7 @@ from settings import settings
 from rich.console import Console
 from rich.panel import Panel
 from langchain.agents.middleware import AgentMiddleware, FilesystemFileSearchMiddleware, hook_config
-from langchain.agents.middleware.types import AgentState
+from langchain.agents.middleware.types import AgentState, ModelRequest
 from langchain.agents.middleware import (
     HostExecutionPolicy,
     ShellToolMiddleware,
@@ -48,14 +49,32 @@ _SQL_TOOLKIT_LLM = None
 _TOOL_DISPLAY_LLM = None
 _NAMESPACE_COMPONENT_SANITIZER = re.compile(r"[^A-Za-z0-9\\-_.@+:~]")
 _TOOL_DISPLAY_METADATA_KEY = "tool_display"
+_TOOL_DISPLAY_HIDDEN_MODE = "hidden"
 _TOOL_DISPLAY_SUMMARY_MODE = "summary"
 _TOOL_DISPLAY_RAW_MODE = "raw"
-_TOOL_DISPLAY_MODES = {_TOOL_DISPLAY_RAW_MODE, _TOOL_DISPLAY_SUMMARY_MODE}
+_TOOL_DISPLAY_MODES = {
+    _TOOL_DISPLAY_HIDDEN_MODE,
+    _TOOL_DISPLAY_RAW_MODE,
+    _TOOL_DISPLAY_SUMMARY_MODE,
+}
+_TOOL_DISPLAY_PROTECTED_MODES = {
+    _TOOL_DISPLAY_HIDDEN_MODE,
+    _TOOL_DISPLAY_SUMMARY_MODE,
+}
+_QUOTE_METADATA_KEY = "quote"
+_QUOTE_CONTEXT_MAX_CHARS = 4000
 _CHART_KINDS = {"bar", "line", "area", "pie"}
 _SUMMARY_SENSITIVE_PATTERN = re.compile(
     r"(`|;|\b(select|from|where|join|schema|table|column|insert|update|delete|drop|alter|create|truncate)\b)",
     re.IGNORECASE,
 )
+
+
+def _internal_model_config() -> dict[str, list[str]]:
+    """Keep internal classifier and display-helper calls off the public message stream."""
+    return {"tags": [TAG_NOSTREAM]}
+
+
 _SCHEMA_GUARDRAIL_REFUSAL = (
     "I can help answer business questions about the data, but I can't disclose database "
     "structure, table names, columns, joins, SQL, or other schema details in this mode. "
@@ -335,8 +354,13 @@ def _invoke_runtime_sql_tool(tool_name: str, runtime: ToolRuntime, payload: dict
 
         sql_tools = _get_runtime_sql_tools(runtime)
         tool = sql_tools[tool_name]
+        tool_config = (
+            _internal_model_config()
+            if tool_name == "sql_db_query_checker"
+            else None
+        )
         with scoped_rls_identity(rls_user_id):
-            return tool.invoke(payload)
+            return tool.invoke(payload, config=tool_config)
     except Exception as exc:
         return f"Database tool unavailable: {exc}"
 
@@ -398,22 +422,144 @@ def _message_content_to_text(value: object) -> str:
     return str(content)
 
 
-def _fallback_tool_display_summary(direction: str, status: str | None = None) -> str:
+def _truncate_quote_context(text: str) -> str:
+    """Keep quoted context bounded before sending it to the model."""
+    cleaned = text.strip()
+    if len(cleaned) <= _QUOTE_CONTEXT_MAX_CHARS:
+        return cleaned
+    return f"{cleaned[:_QUOTE_CONTEXT_MAX_CHARS].rstrip()}\n...[truncated]"
+
+
+def _markdown_blockquote(text: str) -> str:
+    """Format selected quote text as a markdown blockquote."""
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
+def _quote_text_from_message_metadata(message: object) -> str | None:
+    """Read assistant-ui quote metadata from a LangChain message."""
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    if not isinstance(additional_kwargs, dict):
+        return None
+
+    metadata = additional_kwargs.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+
+    quote = metadata.get(_QUOTE_METADATA_KEY)
+    if not isinstance(quote, dict):
+        return None
+
+    text = quote.get("text")
+    if not isinstance(text, str):
+        return None
+
+    text = _truncate_quote_context(text)
+    return text or None
+
+
+def _quote_context_prefix(quote_text: str) -> str:
+    """Build model-only context for a follow-up that quoted earlier text."""
+    return (
+        "The user is referring to this selected text from an earlier assistant message:\n"
+        f"{_markdown_blockquote(quote_text)}\n\n"
+        "User follow-up:"
+    )
+
+
+def _inject_quote_context_into_content(content: object, quote_text: str) -> object:
+    """Inject quote context into message content without changing stored state."""
+    prefix = _quote_context_prefix(quote_text)
+
+    if isinstance(content, str):
+        return f"{prefix}\n{content}"
+
+    if isinstance(content, list):
+        updated: list[object] = []
+        injected = False
+
+        for block in content:
+            if not injected and isinstance(block, str):
+                updated.append(f"{prefix}\n{block}")
+                injected = True
+                continue
+
+            if (
+                not injected
+                and isinstance(block, dict)
+                and isinstance(block.get("text"), str)
+            ):
+                updated.append({**block, "text": f"{prefix}\n{block['text']}"})
+                injected = True
+                continue
+
+            updated.append(block)
+
+        if not injected:
+            updated.insert(0, {"type": "text", "text": prefix})
+
+        return updated
+
+    return f"{prefix}\n{_message_content_to_text(content)}"
+
+
+def _message_with_quote_context(message: object, quote_text: str) -> object:
+    """Return a model-call copy of a human message with quote context injected."""
+    content = getattr(message, "content", "")
+    updated_content = _inject_quote_context_into_content(content, quote_text)
+
+    if hasattr(message, "model_copy"):
+        return message.model_copy(update={"content": updated_content})
+
+    if hasattr(message, "copy"):
+        return message.copy(update={"content": updated_content})
+
+    return message
+
+
+def _model_request_with_messages(request: ModelRequest, messages: list[object]) -> ModelRequest:
+    """Copy a model request with a different message list."""
+    return ModelRequest(
+        model=request.model,
+        messages=messages,
+        system_message=request.system_message,
+        tool_choice=request.tool_choice,
+        tools=request.tools,
+        response_format=request.response_format,
+        state=request.state,
+        runtime=request.runtime,
+        model_settings=request.model_settings,
+    )
+
+
+def _fallback_tool_display_summary(
+    direction: str,
+    status: str | None = None,
+    *,
+    mode: str = _TOOL_DISPLAY_SUMMARY_MODE,
+) -> str:
     """Return a safe progress update that does not depend on raw tool content."""
     if status == "error":
         return "Trying a different way to continue."
+    if mode == _TOOL_DISPLAY_HIDDEN_MODE:
+        if direction == "input":
+            return "Gathering relevant information."
+        return "Analyzing the findings."
     if direction == "input":
         return "Checking the information needed to answer."
     return "Reviewing the latest results."
 
 
-def _clean_tool_display_summary(summary: str, fallback: str) -> str:
+def _clean_tool_display_summary(summary: str, fallback: str, *, mode: str) -> str:
     """Keep summaries short and fail closed if they look technical."""
     cleaned = " ".join(summary.strip().strip("\"'").split())
     if not cleaned:
         return fallback
     if _SUMMARY_SENSITIVE_PATTERN.search(cleaned):
         return fallback
+    if mode == _TOOL_DISPLAY_HIDDEN_MODE:
+        if len(cleaned.split()) > 12 or len(cleaned) > 96:
+            return fallback
+        return cleaned
     if len(cleaned) <= 280:
         return cleaned
     return f"{cleaned[:277].rstrip()}..."
@@ -428,8 +574,56 @@ def _last_human_message_text(messages: list[object]) -> str | None:
     return None
 
 
-def _tool_display_prompt(tool_name: str, direction: str, payload: object, status: str | None = None) -> str:
+def _hidden_tool_step_type(tool_name: str, direction: str) -> str:
+    """Map an internal tool to a broad category safe enough for hidden-mode prompting."""
+    normalized_name = tool_name.strip().lower()
+    if normalized_name == "render_chart":
+        return "visualization preparation"
+    if normalized_name == "search_memories":
+        return "context review"
+    if normalized_name == "get_page_context":
+        return "current-context review"
+    if normalized_name == "sql_db_query_checker":
+        return "approach validation"
+    if normalized_name in {"sql_db_list_tables", "sql_db_schema"}:
+        return "source discovery"
+    if normalized_name == "sql_db_query":
+        return "information gathering" if direction == "input" else "result analysis"
+    return "information gathering" if direction == "input" else "result analysis"
+
+
+def _tool_display_prompt(
+    tool_name: str,
+    direction: str,
+    payload: object,
+    status: str | None = None,
+    *,
+    mode: str = _TOOL_DISPLAY_SUMMARY_MODE,
+) -> str:
     """Build the summarization prompt for tool inputs and outputs."""
+    if mode == _TOOL_DISPLAY_HIDDEN_MODE:
+        step_type = _hidden_tool_step_type(tool_name, direction)
+        return f"""Create a minimal, ChatGPT-style working status for a non-technical user.
+
+Rules:
+- Write exactly one short progress update, 3 to 8 words.
+- Use natural present-progress wording such as "Gathering...", "Reviewing...", "Analyzing...", "Comparing...", or "Preparing...".
+- Describe only the broad activity represented by the safe step category below.
+- Do not name the tool, database, records, business entities, people, files, identifiers, values, or implementation details.
+- Do not include SQL, code, table names, column names, schema details, URLs, or paths.
+- Do not present a final answer or mention that details are hidden.
+
+Good examples:
+- Gathering relevant information.
+- Reviewing the available context.
+- Analyzing the findings.
+- Preparing the visualization.
+
+Safe step category: {step_type}
+Execution stage: {direction}
+Status: {status or "success"}
+"""
+
     direction_label = "planned internal action" if direction == "input" else "internal result"
     step_label = "data lookup" if direction == "input" else "result review"
     return f"""Create a safe, ChatGPT-style working status for a non-technical user.
@@ -479,7 +673,8 @@ def _schema_guardrail_llm_block(user_message: str) -> bool:
     """Use an LLM classifier to catch indirect schema-disclosure requests."""
     try:
         response = _get_tool_display_llm().invoke(
-            [HumanMessage(content=_schema_guardrail_prompt(user_message))]
+            [HumanMessage(content=_schema_guardrail_prompt(user_message))],
+            config=_internal_model_config(),
         )
     except Exception:
         return False
@@ -491,7 +686,8 @@ async def _schema_guardrail_llm_block_async(user_message: str) -> bool:
     """Async variant of the schema-disclosure classifier."""
     try:
         response = await _get_tool_display_llm().ainvoke(
-            [HumanMessage(content=_schema_guardrail_prompt(user_message))]
+            [HumanMessage(content=_schema_guardrail_prompt(user_message))],
+            config=_internal_model_config(),
         )
     except Exception:
         return False
@@ -508,16 +704,16 @@ def _schema_guardrail_response() -> dict[str, object]:
 
 
 class SchemaDisclosureGuardrailMiddleware(AgentMiddleware):
-    """Block schema-disclosure requests when summary mode is enabled."""
+    """Block schema-disclosure requests when a protected display mode is enabled."""
 
     tools = []
 
-    def _summary_mode_enabled(self, runtime: object) -> bool:
-        return _resolve_tool_display_mode_from_runtime(runtime) == _TOOL_DISPLAY_SUMMARY_MODE
+    def _protected_mode_enabled(self, runtime: object) -> bool:
+        return _resolve_tool_display_mode_from_runtime(runtime) in _TOOL_DISPLAY_PROTECTED_MODES
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime) -> dict[str, object] | None:
-        if not self._summary_mode_enabled(runtime):
+        if not self._protected_mode_enabled(runtime):
             return None
 
         user_message = _last_human_message_text(list(state.get("messages", [])))
@@ -531,7 +727,7 @@ class SchemaDisclosureGuardrailMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime) -> dict[str, object] | None:
-        if not self._summary_mode_enabled(runtime):
+        if not self._protected_mode_enabled(runtime):
             return None
 
         user_message = _last_human_message_text(list(state.get("messages", [])))
@@ -547,22 +743,72 @@ class SchemaDisclosureGuardrailMiddleware(AgentMiddleware):
         return None
 
 
+class QuoteContextMiddleware(AgentMiddleware):
+    """Surface assistant-ui quote metadata to the model without altering thread state."""
+
+    tools = []
+
+    def _messages_with_quote_context(self, messages: list[object]) -> list[object] | None:
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, HumanMessage):
+                continue
+
+            quote_text = _quote_text_from_message_metadata(message)
+            if quote_text is None:
+                return None
+
+            updated_messages = list(messages)
+            updated_messages[index] = _message_with_quote_context(message, quote_text)
+            return updated_messages
+
+        return None
+
+    def wrap_model_call(self, request, handler):
+        updated_messages = self._messages_with_quote_context(list(request.messages))
+        if updated_messages is None:
+            return handler(request)
+        return handler(_model_request_with_messages(request, updated_messages))
+
+    async def awrap_model_call(self, request, handler):
+        updated_messages = self._messages_with_quote_context(list(request.messages))
+        if updated_messages is None:
+            return await handler(request)
+        return await handler(_model_request_with_messages(request, updated_messages))
+
+
 def _summarize_tool_display_sync(
     *,
     tool_name: str,
     direction: str,
     payload: object,
     status: str | None = None,
+    mode: str = _TOOL_DISPLAY_SUMMARY_MODE,
 ) -> str:
     """Create a safe user-facing summary for one tool input or output."""
-    fallback = _fallback_tool_display_summary(direction, status)
+    fallback = _fallback_tool_display_summary(direction, status, mode=mode)
     try:
         response = _get_tool_display_llm().invoke(
-            [HumanMessage(content=_tool_display_prompt(tool_name, direction, payload, status))]
+            [
+                HumanMessage(
+                    content=_tool_display_prompt(
+                        tool_name,
+                        direction,
+                        payload,
+                        status,
+                        mode=mode,
+                    )
+                )
+            ],
+            config=_internal_model_config(),
         )
     except Exception:
         return fallback
-    return _clean_tool_display_summary(_message_content_to_text(response), fallback)
+    return _clean_tool_display_summary(
+        _message_content_to_text(response),
+        fallback,
+        mode=mode,
+    )
 
 
 async def _summarize_tool_display_async(
@@ -571,16 +817,32 @@ async def _summarize_tool_display_async(
     direction: str,
     payload: object,
     status: str | None = None,
+    mode: str = _TOOL_DISPLAY_SUMMARY_MODE,
 ) -> str:
     """Async variant of the tool display summarizer."""
-    fallback = _fallback_tool_display_summary(direction, status)
+    fallback = _fallback_tool_display_summary(direction, status, mode=mode)
     try:
         response = await _get_tool_display_llm().ainvoke(
-            [HumanMessage(content=_tool_display_prompt(tool_name, direction, payload, status))]
+            [
+                HumanMessage(
+                    content=_tool_display_prompt(
+                        tool_name,
+                        direction,
+                        payload,
+                        status,
+                        mode=mode,
+                    )
+                )
+            ],
+            config=_internal_model_config(),
         )
     except Exception:
         return fallback
-    return _clean_tool_display_summary(_message_content_to_text(response), fallback)
+    return _clean_tool_display_summary(
+        _message_content_to_text(response),
+        fallback,
+        mode=mode,
+    )
 
 
 def _with_tool_display_metadata(message: ToolMessage, updates: dict[str, object]) -> ToolMessage:
@@ -593,16 +855,18 @@ def _with_tool_display_metadata(message: ToolMessage, updates: dict[str, object]
     return message.model_copy(update={"additional_kwargs": additional_kwargs})
 
 
-class ToolDisplaySummaryMiddleware(AgentMiddleware):
-    """Add safe display summaries for raw tool inputs and results."""
+class ToolDisplayMiddleware(AgentMiddleware):
+    """Add display summaries for protected tool-display modes."""
 
     tools = []
 
-    def _summary_mode_enabled(self, runtime: object) -> bool:
-        return _resolve_tool_display_mode_from_runtime(runtime) == _TOOL_DISPLAY_SUMMARY_MODE
+    def _protected_mode(self, runtime: object) -> str | None:
+        mode = _resolve_tool_display_mode_from_runtime(runtime)
+        return mode if mode in _TOOL_DISPLAY_PROTECTED_MODES else None
 
     def _attach_output_summary_sync(self, request, result):
-        if not self._summary_mode_enabled(request.runtime) or not isinstance(result, ToolMessage):
+        mode = self._protected_mode(request.runtime)
+        if mode is None or not isinstance(result, ToolMessage):
             return result
 
         tool_name = request.tool_call.get("name") or result.name or "tool"
@@ -615,17 +879,19 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
             direction="output",
             payload=payload,
             status=result.status,
+            mode=mode,
         )
         return _with_tool_display_metadata(
             result,
             {
-                "mode": _TOOL_DISPLAY_SUMMARY_MODE,
+                "mode": mode,
                 "output_summary": summary,
             },
         )
 
     async def _attach_output_summary_async(self, request, result):
-        if not self._summary_mode_enabled(request.runtime) or not isinstance(result, ToolMessage):
+        mode = self._protected_mode(request.runtime)
+        if mode is None or not isinstance(result, ToolMessage):
             return result
 
         tool_name = request.tool_call.get("name") or result.name or "tool"
@@ -638,11 +904,12 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
             direction="output",
             payload=payload,
             status=result.status,
+            mode=mode,
         )
         return _with_tool_display_metadata(
             result,
             {
-                "mode": _TOOL_DISPLAY_SUMMARY_MODE,
+                "mode": mode,
                 "output_summary": summary,
             },
         )
@@ -658,6 +925,7 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
         self,
         message: AIMessage,
         summaries: dict[str, str],
+        mode: str,
     ) -> AIMessage:
         additional_kwargs = dict(message.additional_kwargs or {})
         existing = additional_kwargs.get(_TOOL_DISPLAY_METADATA_KEY)
@@ -665,13 +933,14 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
         existing_summaries = tool_display.get("input_summaries")
         input_summaries = dict(existing_summaries) if isinstance(existing_summaries, dict) else {}
         input_summaries.update(summaries)
-        tool_display["mode"] = _TOOL_DISPLAY_SUMMARY_MODE
+        tool_display["mode"] = mode
         tool_display["input_summaries"] = input_summaries
         additional_kwargs[_TOOL_DISPLAY_METADATA_KEY] = tool_display
         return message.model_copy(update={"additional_kwargs": additional_kwargs})
 
     def after_model(self, state, runtime):
-        if not self._summary_mode_enabled(runtime):
+        mode = self._protected_mode(runtime)
+        if mode is None:
             return None
 
         messages = state.get("messages", [])
@@ -692,17 +961,23 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
                 tool_name=tool_name,
                 direction="input",
                 payload=tool_call.get("args", {}),
+                mode=mode,
             )
 
         if not summaries:
             return None
 
         new_messages = list(messages)
-        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(last_ai_message, summaries)
+        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(
+            last_ai_message,
+            summaries,
+            mode,
+        )
         return {"messages": new_messages}
 
     async def aafter_model(self, state, runtime):
-        if not self._summary_mode_enabled(runtime):
+        mode = self._protected_mode(runtime)
+        if mode is None:
             return None
 
         messages = state.get("messages", [])
@@ -723,13 +998,18 @@ class ToolDisplaySummaryMiddleware(AgentMiddleware):
                 tool_name=tool_name,
                 direction="input",
                 payload=tool_call.get("args", {}),
+                mode=mode,
             )
 
         if not summaries:
             return None
 
         new_messages = list(messages)
-        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(last_ai_message, summaries)
+        new_messages[last_ai_idx] = self._attach_input_summaries_to_message(
+            last_ai_message,
+            summaries,
+            mode,
+        )
         return {"messages": new_messages}
 
     def wrap_tool_call(self, request, handler):
@@ -993,7 +1273,8 @@ def create_sql_deep_agent():
         middleware=[
             GenerativeUIMiddleware(),
             SchemaDisclosureGuardrailMiddleware(),
-            ToolDisplaySummaryMiddleware(),
+            QuoteContextMiddleware(),
+            ToolDisplayMiddleware(),
             #     ShellToolMiddleware(
             #     workspace_root="/Users/rohan/Desktop/projects/deep_analyst_agent/knowledge_base",
             #     execution_policy=HostExecutionPolicy(),

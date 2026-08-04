@@ -14,6 +14,7 @@
     "@assistant-ui/react-langgraph": "^0.13.11",
     "@assistant-ui/store": "^0.2.8",
     "@langchain/langgraph-sdk": "^1.8.8",
+    "@supabase/supabase-js": "^2.105.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
